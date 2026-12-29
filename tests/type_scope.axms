@@ -1,0 +1,3 @@
+INT x = 1
+TASK f()
+  SAY x

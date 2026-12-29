@@ -1,0 +1,3 @@
+INT x = 5
+IF x > 1
+SAY x

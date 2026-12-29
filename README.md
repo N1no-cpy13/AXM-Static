@@ -1,0 +1,93 @@
+# AXM Static
+
+A statically typed, compiled variant of the AXM scripting language from Axiom-2D. The compiler is written in C++ and produces native executables through LLVM.
+
+> **Status:** experimental (v0). The language may change.
+
+The dynamically typed, Python-based AXM is a separate project: [Axiom-2D](https://github.com/N1no-cpy13/Axiom-2D).
+
+## Requirements
+
+- A C++17 compiler and a C compiler (`cc`)
+- CMake 3.16 or newer
+- LLVM 17 or 18 with development files
+
+On Linux Mint or Ubuntu:
+
+```bash
+sudo apt install build-essential cmake llvm-dev clang zlib1g-dev libzstd-dev
+```
+
+Check that your distribution installs LLVM 17 or 18.
+
+## Build
+
+```bash
+cmake -S . -B build
+cmake --build build
+```
+
+If CMake picks the wrong LLVM version, point it at the one you want:
+
+```bash
+cmake -S . -B build -DLLVM_DIR=$(llvm-config --cmakedir)
+```
+
+## Usage
+
+```bash
+./build/axms program.axms          # creates ./program
+./build/axms program.axms -o app   # choose the output name
+./build/axms program.axms --emit-llvm   # print the LLVM IR
+```
+
+Compiled programs are linked against a small runtime inside the `build/` folder, so keep that folder while compiling.
+
+## Example
+
+`hello.axms`:
+
+```
+TASK factorial(INT n) -> INT
+  IF n <= 1
+    RETURN 1
+  RETURN n * factorial(n - 1)
+
+FOR i IN 5
+  SAYF "{i}! = {factorial(i)}"
+```
+
+```bash
+./build/axms hello.axms && ./hello
+```
+
+```
+[AXIOM] 0! = 1
+[AXIOM] 1! = 1
+[AXIOM] 2! = 2
+[AXIOM] 3! = 6
+[AXIOM] 4! = 24
+```
+
+## Language
+
+- Types: `INT`, `FLOAT`, `BOOL`, `STR`, always written explicitly
+- No automatic conversions
+- `TASK`, `IF` / `ELIF` / `ELSE`, `WHILE ... DO`, `FOR`, `SAY`, `SAYF`
+
+The full rules are in [docs/v0.md](docs/v0.md).
+
+## Project layout
+
+```
+src/         compiler (lexer, parser, type checker, code generation)
+runtime/     functions linked into compiled programs
+docs/        specification
+tests/       sample programs
+```
+
+## Known limitations
+
+- Very deep recursion crashes without a clear message.
+- No lists, classes, imports or garbage collector yet.
+- Tested on Linux only.
