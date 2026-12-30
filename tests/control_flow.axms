@@ -1,0 +1,19 @@
+// IF, WHILE, FOR, and SWITCH
+INT count = 0
+WHILE (count < 3)
+  count += 1
+  SWITCH count
+    CASE 1
+      SAY("one")
+    CASE 2
+      SAY("two")
+    DEFAULT
+      SAY("more: {count}")
+
+FOR i IN 10
+  IF (i == 1)
+    CONTINUE
+  ELIF (i == 4)
+    BREAK
+  ELSE
+    SAY("i = {i}")

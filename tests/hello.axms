@@ -1,2 +1,2 @@
-INT x = 5
-SAY x
+// The smallest AXM Static program
+SAY("Hello, AXM Static!")

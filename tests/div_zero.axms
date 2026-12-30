@@ -1,4 +1,0 @@
-INT x = 10
-INT y = 0
-SAY "mulai"
-SAY x / y

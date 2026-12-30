@@ -1,4 +1,0 @@
-IF TRUE
-  SAY "a"
-IF TRUE
-	SAY "b"

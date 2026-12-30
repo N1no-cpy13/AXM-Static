@@ -4,16 +4,17 @@
 
 enum class TokenKind {
     // literals and names
-    Identifier, IntLiteral, FloatLiteral, StringLiteral,
+    Identifier, IntLiteral, FloatLiteral, CharLiteral, StringLiteral,
     // keywords
-    KwTask, KwReturn, KwIf, KwElif, KwElse, KwWhile, KwDo, KwFor, KwIn,
-    KwBreak, KwContinue, KwSay, KwSayf, KwAnd, KwOr, KwNot,
-    KwTrue, KwFalse, KwInt, KwFloat, KwBool, KwStr,
+    KwTask, KwReturn, KwIf, KwElif, KwElse, KwWhile, KwFor, KwIn,
+    KwBreak, KwContinue, KwSay, KwAnd, KwOr, KwNot,
+    KwTrue, KwFalse, TypeName, KwVoid,
+    KwSwitch, KwCase, KwDefault,
     // operators and punctuation
     Plus, Minus, Star, Slash, Percent,
     Assign, PlusAssign, MinusAssign, StarAssign, SlashAssign, PercentAssign,
     Equal, NotEqual, Less, Greater, LessEqual, GreaterEqual,
-    Arrow, LParen, RParen, Comma,
+    Arrow, Bang, LParen, RParen, Comma,
     // layout
     Newline, Indent, Dedent, EndOfFile
 };

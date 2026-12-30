@@ -1,6 +1,7 @@
 // src/codegen.cpp  -  AST to LLVM IR to executable
 #include "codegen.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <stdexcept>
 #include <unordered_map>
@@ -81,14 +82,15 @@ private:
     std::vector<Loop> loops;
 
     llvm::Type* typeOf(Type type) {
+        if (isInteger(type)) return builder.getIntNTy(bitsOf(type));
         switch (type) {
-            case Type::Int: return builder.getInt64Ty();
-            case Type::Float: return builder.getDoubleTy();
+            case Type::Float32: return builder.getFloatTy();
+            case Type::Float64: return builder.getDoubleTy();
             case Type::Bool: return builder.getInt1Ty();
+            case Type::Char: return builder.getInt8Ty();
             case Type::Str: return builder.getPtrTy();
-            case Type::Void: break;
+            default: return builder.getVoidTy();
         }
-        return builder.getVoidTy();
     }
 
     void startFunction(llvm::Function* f) {
@@ -126,7 +128,7 @@ private:
     }
 
     // stop the program with a message when 'bad' is true
-    void failIf(Value* bad, int line, const char* message) {
+    void failIf(Value* bad, int line, const std::string& message) {
         BasicBlock* error = newBlock("error");
         BasicBlock* ok = newBlock("ok");
         builder.CreateCondBr(bad, error, ok);
@@ -162,7 +164,7 @@ private:
                 Value* value = expression(*s.expr);
                 if (s.op != "=") {
                     Value* old = builder.CreateLoad(slot->getAllocatedType(), slot);
-                    value = arithmetic(s.op.substr(0, 1), old, value, s.line);
+                    value = arithmetic(s.op.substr(0, 1), old, value, s.expr->type, s.line);
                 }
                 builder.CreateStore(value, slot);
                 break;
@@ -177,13 +179,6 @@ private:
             case Stmt::Kind::Break: builder.CreateBr(loops.back().end); break;
             case Stmt::Kind::Continue: builder.CreateBr(loops.back().next); break;
             case Stmt::Kind::Say: {
-                Value* value = expression(*s.expr);
-                callRuntime("axms_begin", {});
-                print(value, s.expr->type);
-                callRuntime("axms_end", {});
-                break;
-            }
-            case Stmt::Kind::Sayf: {
                 // evaluate everything first: a called task may print too
                 std::vector<Value*> values;
                 for (const auto& part : s.parts) values.push_back(expression(*part));
@@ -193,20 +188,29 @@ private:
                 callRuntime("axms_end", {});
                 break;
             }
+            case Stmt::Kind::Switch: switchStatement(s); break;
+            case Stmt::Kind::Case: break;  // handled by Switch
             case Stmt::Kind::Expression: expression(*s.expr); break;
         }
     }
 
     void print(Value* value, Type type) {
-        switch (type) {
-            case Type::Int: callRuntime("axms_int", {value}); break;
-            case Type::Float: callRuntime("axms_float", {value}); break;
-            case Type::Bool:
-                callRuntime("axms_bool",
-                            {builder.CreateZExt(value, builder.getInt32Ty())});
-                break;
-            case Type::Str: callRuntime("axms_str", {value}); break;
-            case Type::Void: break;
+        if (isSigned(type)) {
+            callRuntime("axms_int", {builder.CreateSExt(value, builder.getInt64Ty())});
+        } else if (isUnsigned(type)) {
+            callRuntime("axms_uint", {builder.CreateZExt(value, builder.getInt64Ty())});
+        } else if (type == Type::Float32) {
+            callRuntime("axms_float32",
+                        {builder.CreateFPExt(value, builder.getDoubleTy())});
+        } else if (type == Type::Float64) {
+            callRuntime("axms_float", {value});
+        } else if (type == Type::Bool) {
+            callRuntime("axms_bool",
+                        {builder.CreateZExt(value, builder.getInt32Ty())});
+        } else if (type == Type::Char) {
+            callRuntime("axms_char", {builder.CreateZExt(value, builder.getInt32Ty())});
+        } else if (type == Type::Str) {
+            callRuntime("axms_str", {value});
         }
     }
 
@@ -225,6 +229,27 @@ private:
         block(s.elseBody);
         if (!terminated()) builder.CreateBr(end);
 
+        builder.SetInsertPoint(end);
+        if (end->hasNPredecessors(0)) builder.CreateUnreachable();
+    }
+
+    void switchStatement(const Stmt& s) {
+        Value* subject = expression(*s.expr);  // evaluated once
+        BasicBlock* end = newBlock("endswitch");
+
+        for (const auto& c : s.body) {
+            BasicBlock* body = newBlock("case");
+            BasicBlock* next = newBlock("nextcase");
+            builder.CreateCondBr(
+                builder.CreateICmpEQ(subject, expression(*c->expr)), body, next);
+            builder.SetInsertPoint(body);
+            block(c->body);
+            if (!terminated()) builder.CreateBr(end);
+            builder.SetInsertPoint(next);
+        }
+
+        block(s.elseBody);
+        if (!terminated()) builder.CreateBr(end);
         builder.SetInsertPoint(end);
         if (end->hasNPredecessors(0)) builder.CreateUnreachable();
     }
@@ -285,9 +310,13 @@ private:
     // ---------- expressions ----------
     Value* expression(const Expr& e) {
         switch (e.kind) {
-            case Expr::Kind::Int: return builder.getInt64(std::stoll(e.text));
+            case Expr::Kind::Int:
+                return llvm::ConstantInt::get(typeOf(e.type),
+                                              std::stoull(e.text));
             case Expr::Kind::Float:
-                return llvm::ConstantFP::get(builder.getDoubleTy(), e.text);
+                return llvm::ConstantFP::get(typeOf(e.type), e.text);
+            case Expr::Kind::Char:
+                return builder.getInt8(static_cast<uint8_t>(e.text[0]));
             case Expr::Kind::Str: return builder.CreateGlobalStringPtr(e.text);
             case Expr::Kind::Bool: return builder.getInt1(e.text == "TRUE");
             case Expr::Kind::Name: {
@@ -302,10 +331,15 @@ private:
     }
 
     Value* unary(const Expr& e) {
-        Value* value = expression(*e.args[0]);
+        const Expr& operand = *e.args[0];
+        if (e.text == "-" && operand.kind == Expr::Kind::Int)
+            return llvm::ConstantInt::get(typeOf(e.type),
+                                          0 - std::stoull(operand.text));
+        Value* value = expression(operand);
         if (e.text == "NOT") return builder.CreateNot(value);
-        if (e.type == Type::Float) return builder.CreateFNeg(value);
-        return arithmetic("-", builder.getInt64(0), value, e.line);
+        if (isFloating(e.type)) return builder.CreateFNeg(value);
+        return arithmetic("-", llvm::ConstantInt::get(value->getType(), 0), value,
+                          e.type, e.line);
     }
 
     Value* binary(const Expr& e) {
@@ -315,14 +349,17 @@ private:
         Value* a = expression(*e.args[0]);
         Value* b = expression(*e.args[1]);
         using P = llvm::CmpInst::Predicate;
-        const bool isFloat = e.args[0]->type == Type::Float;
-        if (op == "==") return builder.CreateCmp(isFloat ? P::FCMP_OEQ : P::ICMP_EQ, a, b);
-        if (op == "!=") return builder.CreateCmp(isFloat ? P::FCMP_UNE : P::ICMP_NE, a, b);
-        if (op == "<") return builder.CreateCmp(isFloat ? P::FCMP_OLT : P::ICMP_SLT, a, b);
-        if (op == ">") return builder.CreateCmp(isFloat ? P::FCMP_OGT : P::ICMP_SGT, a, b);
-        if (op == "<=") return builder.CreateCmp(isFloat ? P::FCMP_OLE : P::ICMP_SLE, a, b);
-        if (op == ">=") return builder.CreateCmp(isFloat ? P::FCMP_OGE : P::ICMP_SGE, a, b);
-        return arithmetic(op, a, b, e.line);
+        const Type type = e.args[0]->type;
+        const bool real = isFloating(type);
+        const bool u = isUnsigned(type);
+        const auto pick = [&](P f, P s, P us) { return real ? f : u ? us : s; };
+        if (op == "==") return builder.CreateCmp(real ? P::FCMP_OEQ : P::ICMP_EQ, a, b);
+        if (op == "!=") return builder.CreateCmp(real ? P::FCMP_UNE : P::ICMP_NE, a, b);
+        if (op == "<") return builder.CreateCmp(pick(P::FCMP_OLT, P::ICMP_SLT, P::ICMP_ULT), a, b);
+        if (op == ">") return builder.CreateCmp(pick(P::FCMP_OGT, P::ICMP_SGT, P::ICMP_UGT), a, b);
+        if (op == "<=") return builder.CreateCmp(pick(P::FCMP_OLE, P::ICMP_SLE, P::ICMP_ULE), a, b);
+        if (op == ">=") return builder.CreateCmp(pick(P::FCMP_OGE, P::ICMP_SGE, P::ICMP_UGE), a, b);
+        return arithmetic(op, a, b, e.type, e.line);
     }
 
     // AND / OR skip the right side when the left side already decides
@@ -346,8 +383,8 @@ private:
         return result;
     }
 
-    Value* arithmetic(const std::string& op, Value* a, Value* b, int line) {
-        if (a->getType()->isDoubleTy()) {
+    Value* arithmetic(const std::string& op, Value* a, Value* b, Type type, int line) {
+        if (isFloating(type)) {
             if (op == "+") return builder.CreateFAdd(a, b);
             if (op == "-") return builder.CreateFSub(a, b);
             if (op == "*") return builder.CreateFMul(a, b);
@@ -356,42 +393,85 @@ private:
             return op == "/" ? builder.CreateFDiv(a, b) : builder.CreateFRem(a, b);
         }
 
+        const bool u = isUnsigned(type);
+        const std::string overflowed = std::string(typeName(type)) + " overflow";
         if (op == "/" || op == "%") {
-            failIf(builder.CreateICmpEQ(b, builder.getInt64(0)), line, "Division by zero");
-            Value* overflow = builder.CreateAnd(
-                builder.CreateICmpEQ(a, builder.getInt64(INT64_MIN)),
-                builder.CreateICmpEQ(b, builder.getInt64(-1)));
-            failIf(overflow, line, "INT overflow");
+            failIf(builder.CreateICmpEQ(b, llvm::ConstantInt::get(b->getType(), 0)),
+                   line, "Division by zero");
+            if (u) return op == "/" ? builder.CreateUDiv(a, b) : builder.CreateURem(a, b);
+            Value* smallest = llvm::ConstantInt::get(
+                context, llvm::APInt::getSignedMinValue(bitsOf(type)));
+            failIf(builder.CreateAnd(
+                       builder.CreateICmpEQ(a, smallest),
+                       builder.CreateICmpEQ(b, llvm::ConstantInt::getSigned(b->getType(), -1))),
+                   line, overflowed);
             return op == "/" ? builder.CreateSDiv(a, b) : builder.CreateSRem(a, b);
         }
 
-        const llvm::Intrinsic::ID id =
-            op == "+" ? llvm::Intrinsic::sadd_with_overflow
-            : op == "-" ? llvm::Intrinsic::ssub_with_overflow
-                        : llvm::Intrinsic::smul_with_overflow;
+        namespace I = llvm::Intrinsic;
+        const I::ID id =
+            op == "+" ? (u ? I::uadd_with_overflow : I::sadd_with_overflow)
+            : op == "-" ? (u ? I::usub_with_overflow : I::ssub_with_overflow)
+                        : (u ? I::umul_with_overflow : I::smul_with_overflow);
         Value* pair = builder.CreateBinaryIntrinsic(id, a, b);
-        failIf(builder.CreateExtractValue(pair, 1), line, "INT overflow");
+        failIf(builder.CreateExtractValue(pair, 1), line, overflowed);
         return builder.CreateExtractValue(pair, 0);
+    }
+
+    // INT8(x), UINT32(x), FLOAT(x) ... stops the program if x does not fit
+    Value* convert(Value* value, Type from, Type to, int line) {
+        llvm::Type* target = typeOf(to);
+        if (isFloating(to)) {
+            if (isSigned(from)) return builder.CreateSIToFP(value, target);
+            if (isUnsigned(from)) return builder.CreateUIToFP(value, target);
+            return builder.CreateFPCast(value, target);
+        }
+
+        const std::string message =
+            std::string("value does not fit in ") + typeName(to);
+        const int bits = bitsOf(to);
+        if (isFloating(from)) {
+            llvm::Type* real = builder.getDoubleTy();
+            Value* whole = builder.CreateUnaryIntrinsic(
+                llvm::Intrinsic::trunc, builder.CreateFPExt(value, real));
+            const double limit = std::ldexp(1.0, isSigned(to) ? bits - 1 : bits);
+            const double lowest = isSigned(to) ? -limit : 0.0;
+            Value* fits = builder.CreateAnd(
+                builder.CreateFCmpOGE(whole, llvm::ConstantFP::get(real, lowest)),
+                builder.CreateFCmpOLT(whole, llvm::ConstantFP::get(real, limit)));
+            failIf(builder.CreateNot(fits), line, message);
+            return isSigned(to) ? builder.CreateFPToSI(value, target)
+                                : builder.CreateFPToUI(value, target);
+        }
+
+        // compare in 128 bits, where every integer type fits
+        llvm::Type* wide = builder.getInt128Ty();
+        Value* number = isSigned(from) ? builder.CreateSExt(value, wide)
+                                       : builder.CreateZExt(value, wide);
+        const llvm::APInt low = isSigned(to)
+            ? llvm::APInt::getSignedMinValue(bits).sext(128)
+            : llvm::APInt(128, 0);
+        const llvm::APInt high = isSigned(to)
+            ? llvm::APInt::getSignedMaxValue(bits).sext(128)
+            : llvm::APInt::getMaxValue(bits).zext(128);
+        failIf(builder.CreateOr(
+                   builder.CreateICmpSLT(number, llvm::ConstantInt::get(context, low)),
+                   builder.CreateICmpSGT(number, llvm::ConstantInt::get(context, high))),
+               line, message);
+        return builder.CreateTrunc(number, target);
     }
 
     Value* call(const Expr& e) {
         std::vector<Value*> args;
         for (const auto& arg : e.args) args.push_back(expression(*arg));
 
-        if (e.text == "FLOAT") {
-            return args[0]->getType()->isDoubleTy()
-                       ? args[0]
-                       : builder.CreateSIToFP(args[0], builder.getDoubleTy());
+        if (e.text == "SLEEP") {
+            callRuntime("axms_sleep", args);
+            return nullptr;
         }
-        if (e.text == "INT") {
-            if (!args[0]->getType()->isDoubleTy()) return args[0];
-            llvm::Type* real = builder.getDoubleTy();
-            Value* fits = builder.CreateAnd(
-                builder.CreateFCmpOGE(args[0], llvm::ConstantFP::get(real, -9223372036854775808.0)),
-                builder.CreateFCmpOLT(args[0], llvm::ConstantFP::get(real, 9223372036854775808.0)));
-            failIf(builder.CreateNot(fits), e.line, "FLOAT does not fit in INT");
-            return builder.CreateFPToSI(args[0], builder.getInt64Ty());
-        }
+        const Type target = typeFromName(e.text);
+        if (target != Type::Void)
+            return convert(args[0], e.args[0]->type, target, e.line);
         return builder.CreateCall(tasks.at(e.text), args);
     }
 };
@@ -430,13 +510,13 @@ void writeObject(llvm::Module& module, const std::string& path) {
     llvm::raw_fd_ostream out(path, code, llvm::sys::fs::OF_None);
     if (code) throw std::runtime_error("cannot write " + path + ": " + code.message());
 
-    #if LLVM_VERSION_MAJOR >= 18
-		const auto fileType = llvm::CodeGenFileType::ObjectFile;
-	#else
-		const auto fileType = llvm::CGFT_ObjectFile; 
-	#endif
-		llvm::legacy::PassManager emitter;
-		if (machine->addPassesToEmitFile(emitter, out, nullptr, fileType))
+#if LLVM_VERSION_MAJOR >= 18
+    const auto fileType = llvm::CodeGenFileType::ObjectFile;
+#else
+    const auto fileType = llvm::CGFT_ObjectFile;  // name used before LLVM 18
+#endif
+    llvm::legacy::PassManager emitter;
+    if (machine->addPassesToEmitFile(emitter, out, nullptr, fileType))
         throw std::runtime_error("this target cannot produce object files");
     emitter.run(module);
 }

@@ -1,0 +1,15 @@
+// Sized types and conversions
+INT8 small = 100
+UINT8 byte = 250
+INT32 medium = 100000
+UINT64 huge = 18446744073709551615
+FLOAT32 ratio = 0.1
+
+SAY(small, byte, medium)
+SAY(huge)
+SAY(ratio)
+
+// different types are never mixed, so convert first
+SAY(INT(small) + INT(medium))
+SAY(FLOAT(small) / 8.0)
+SAY(INT(9.9))

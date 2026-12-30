@@ -13,10 +13,7 @@ ExprPtr makeExpr(Expr::Kind kind, const std::string& text, int line) {
     return e;
 }
 
-bool isTypeToken(TokenKind k) {
-    return k == TokenKind::KwInt || k == TokenKind::KwFloat ||
-           k == TokenKind::KwBool || k == TokenKind::KwStr;
-}
+bool isTypeToken(TokenKind k) { return k == TokenKind::TypeName; }
 
 class Parser {
 public:
@@ -75,13 +72,9 @@ private:
     }
 
     Type type() {
-        switch (cur().kind) {
-            case TokenKind::KwInt: advance(); return Type::Int;
-            case TokenKind::KwFloat: advance(); return Type::Float;
-            case TokenKind::KwBool: advance(); return Type::Bool;
-            case TokenKind::KwStr: advance(); return Type::Str;
-            default: fail("expected a type (INT, FLOAT, BOOL, STR), found " + found());
-        }
+        if (!check(TokenKind::TypeName))
+            fail("expected a type (INT, FLOAT, BOOL, STR, ...), found " + found());
+        return typeFromName(advance().text);
     }
 
     Task task() {
@@ -98,7 +91,8 @@ private:
             } while (match(TokenKind::Comma));
         }
         expect(TokenKind::RParen, "')'");
-        if (match(TokenKind::Arrow)) result.returnType = type();
+        if (match(TokenKind::Arrow) && !match(TokenKind::KwVoid))
+            result.returnType = type();
         result.body = block();
         return result;
     }
@@ -128,8 +122,9 @@ private:
             case TokenKind::KwWhile: {
                 advance();
                 auto s = make(Stmt::Kind::While, line);
-                s->expr = expression();
-                expect(TokenKind::KwDo, "DO");
+                s->expr = condition("WHILE");
+                if (check(TokenKind::Identifier) && cur().text == "DO")
+                    fail("DO was removed, write only WHILE <condition>");
                 s->body = block();
                 return s;
             }
@@ -157,25 +152,28 @@ private:
                 endLine();
                 return s;
             }
-            case TokenKind::KwSay: {
-                advance();
-                auto s = make(Stmt::Kind::Say, line);
-                s->expr = expression();
-                endLine();
-                return s;
-            }
-            case TokenKind::KwSayf:
-                return sayf();
+            case TokenKind::KwSay:
+                return say();
+            case TokenKind::KwSwitch:
+                return switchStatement();
+            case TokenKind::KwCase:
+            case TokenKind::KwDefault:
+                fail(found() + " is only allowed inside SWITCH");
             case TokenKind::KwTask:
                 fail("TASK is only allowed at the top level");
             default:
                 break;
         }
 
-        // INT x = 5   (but INT(x) is a conversion)
+        if (check(TokenKind::Identifier) && cur().text == "SAYF" &&
+            next().kind == TokenKind::StringLiteral)
+            fail("SAYF was removed, SAY(\"...{x}...\") does the same");
+
+        // INT x = 5, INT! x = 5   (but INT(x) is a conversion)
         if (isTypeToken(cur().kind) && next().kind != TokenKind::LParen) {
             auto s = make(Stmt::Kind::VarDecl, line);
             s->type = type();
+            s->constant = match(TokenKind::Bang);
             s->name = expect(TokenKind::Identifier, "variable name").text;
             expect(TokenKind::Assign, "'=' (a variable needs a start value)");
             s->expr = expression();
@@ -202,47 +200,96 @@ private:
         return s;
     }
 
+    // IF (x) and WHILE (x): the parentheses are required
+    ExprPtr condition(const std::string& keyword) {
+        expect(TokenKind::LParen, "'(' after " + keyword);
+        ExprPtr e = expression();
+        expect(TokenKind::RParen, "')'");
+        return e;
+    }
+
     // handles IF and ELIF
     StmtPtr ifStatement() {
+        const std::string keyword = cur().text;
         auto s = make(Stmt::Kind::If, advance().line);
-        s->expr = expression();
+        s->expr = condition(keyword);
         s->body = block();
-        if (check(TokenKind::KwElif)) {
+        if (check(TokenKind::KwElif))
             s->elseBody.push_back(ifStatement());
-        } else if (match(TokenKind::KwElse)) {
+        else if (match(TokenKind::KwElse))
             s->elseBody = block();
-        }
         return s;
     }
 
-    StmtPtr sayf() {
-        auto s = make(Stmt::Kind::Sayf, advance().line);
-        const std::string text =
-            expect(TokenKind::StringLiteral, "a string after SAYF").text;
-        size_t start = 0;
-        while (start < text.size()) {
-            const size_t open = text.find('{', start);
-            const std::string plain = text.substr(start, open - start);
-            if (plain.find('}') != std::string::npos)
-                throw CompileError(s->line, "'}' without '{' in SAYF");
-            if (!plain.empty())
-                s->parts.push_back(makeExpr(Expr::Kind::Str, plain, s->line));
-            if (open == std::string::npos) break;
-            const size_t close = text.find('}', open);
-            if (close == std::string::npos)
-                throw CompileError(s->line, "'{' is not closed in SAYF");
-            s->parts.push_back(
-                interpolation(text.substr(open + 1, close - open - 1), s->line));
-            start = close + 1;
+    StmtPtr switchStatement() {
+        auto s = make(Stmt::Kind::Switch, advance().line);
+        s->expr = expression();
+        expect(TokenKind::Newline, "end of line");
+        expect(TokenKind::Indent, "indented CASE lines");
+        while (check(TokenKind::KwCase)) {
+            auto c = make(Stmt::Kind::Case, advance().line);
+            c->expr = expression();
+            c->body = block();
+            s->body.push_back(std::move(c));
         }
+        if (s->body.empty()) fail("SWITCH needs at least one CASE");
+        if (match(TokenKind::KwDefault)) s->elseBody = block();
+        expect(TokenKind::Dedent, "CASE, DEFAULT, or the end of SWITCH");
+        return s;
+    }
+
+    // SAY(a, b, ...)  prints the values separated by spaces
+    StmtPtr say() {
+        auto s = make(Stmt::Kind::Say, advance().line);
+        expect(TokenKind::LParen, "'(' after SAY");
+        do {
+            if (!s->parts.empty())
+                s->parts.push_back(makeExpr(Expr::Kind::Str, " ", s->line));
+            // a text written directly in SAY may contain {expressions}
+            if (check(TokenKind::StringLiteral) &&
+                (next().kind == TokenKind::Comma || next().kind == TokenKind::RParen))
+                sayText(*s, advance().text);
+            else
+                s->parts.push_back(expression());
+        } while (match(TokenKind::Comma));
+        expect(TokenKind::RParen, "')'");
         endLine();
         return s;
+    }
+
+    void sayText(Stmt& s, const std::string& text) {
+        std::string plain;
+        const auto flush = [&] {
+            if (!plain.empty())
+                s.parts.push_back(makeExpr(Expr::Kind::Str, plain, s.line));
+            plain.clear();
+        };
+        for (size_t i = 0; i < text.size(); ++i) {
+            const char c = text[i];
+            if ((c == '{' || c == '}') && i + 1 < text.size() && text[i + 1] == c) {
+                plain += c;  // {{ and }} print one brace
+                ++i;
+            } else if (c == '}') {
+                throw CompileError(s.line, "'}' without '{' in SAY, write '}}' to print it");
+            } else if (c == '{') {
+                const size_t close = text.find('}', i);
+                if (close == std::string::npos)
+                    throw CompileError(s.line, "'{' is not closed in SAY, write '{{' to print it");
+                flush();
+                s.parts.push_back(
+                    interpolation(text.substr(i + 1, close - i - 1), s.line));
+                i = close;
+            } else {
+                plain += c;
+            }
+        }
+        flush();
     }
 
     ExprPtr interpolation(const std::string& code, int line) {
         const size_t first = code.find_first_not_of(" \t");
         if (first == std::string::npos)
-            throw CompileError(line, "empty {} in SAYF");
+            throw CompileError(line, "empty {} in SAY");
         try {
             std::vector<Token> inner = lex(code.substr(first));
             for (Token& t : inner) t.line = line;
@@ -342,6 +389,9 @@ private:
             case TokenKind::FloatLiteral:
                 advance();
                 return makeExpr(Expr::Kind::Float, t.text, t.line);
+            case TokenKind::CharLiteral:
+                advance();
+                return makeExpr(Expr::Kind::Char, t.text, t.line);
             case TokenKind::StringLiteral:
                 advance();
                 return makeExpr(Expr::Kind::Str, t.text, t.line);

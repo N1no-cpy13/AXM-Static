@@ -2,20 +2,31 @@
 #include "ast.hpp"
 
 const char* typeName(Type type) {
-    switch (type) {
-        case Type::Int: return "INT";
-        case Type::Float: return "FLOAT";
-        case Type::Bool: return "BOOL";
-        case Type::Str: return "STR";
-        case Type::Void: break;
+    // same order as Type
+    static const char* names[] = {
+        "VOID", "INT8", "INT16", "INT32", "INT",
+        "UINT8", "UINT16", "UINT32", "UINT64",
+        "FLOAT32", "FLOAT", "BOOL", "CHAR", "STR"};
+    return names[static_cast<int>(type)];
+}
+
+Type typeFromName(const std::string& name) {
+    if (name == "INT64") return Type::Int64;
+    if (name == "FLOAT64") return Type::Float64;
+    for (int i = 1; i <= static_cast<int>(Type::Str); ++i) {
+        const Type type = static_cast<Type>(i);
+        if (name == typeName(type)) return type;
     }
-    return "VOID";
+    return Type::Void;
 }
 
 namespace {
 
 void printExpr(const Expr& e, std::ostream& out) {
     switch (e.kind) {
+        case Expr::Kind::Char:
+            out << '\'' << e.text << '\'';
+            return;
         case Expr::Kind::Str:
             out << '"' << e.text << '"';
             return;
@@ -41,7 +52,7 @@ void printStmt(const Stmt& s, int depth, std::ostream& out) {
     out << pad;
     switch (s.kind) {
         case Stmt::Kind::VarDecl:
-            out << "decl " << typeName(s.type) << ' ' << s.name << ' ';
+            out << "decl " << typeName(s.type) << (s.constant ? "! " : " ") << s.name << ' ';
             break;
         case Stmt::Kind::Assign:
             out << "assign " << s.name << ' ' << s.op << ' ';
@@ -53,7 +64,8 @@ void printStmt(const Stmt& s, int depth, std::ostream& out) {
         case Stmt::Kind::Break: out << "break"; break;
         case Stmt::Kind::Continue: out << "continue"; break;
         case Stmt::Kind::Say: out << "say "; break;
-        case Stmt::Kind::Sayf: out << "sayf"; break;
+        case Stmt::Kind::Switch: out << "switch "; break;
+        case Stmt::Kind::Case: out << "case "; break;
         case Stmt::Kind::Expression: break;
     }
     if (s.expr) printExpr(*s.expr, out);
@@ -65,7 +77,7 @@ void printStmt(const Stmt& s, int depth, std::ostream& out) {
 
     printBlock(s.body, depth + 1, out);
     if (!s.elseBody.empty()) {
-        out << pad << "else\n";
+        out << pad << (s.kind == Stmt::Kind::Switch ? "default\n" : "else\n");
         printBlock(s.elseBody, depth + 1, out);
     }
 }

@@ -8,14 +8,15 @@
 const char* tokenName(TokenKind kind) {
     // same order as TokenKind
     static const char* names[] = {
-        "IDENT", "INT_LIT", "FLOAT_LIT", "STR_LIT",
-        "TASK", "RETURN", "IF", "ELIF", "ELSE", "WHILE", "DO", "FOR", "IN",
-        "BREAK", "CONTINUE", "SAY", "SAYF", "AND", "OR", "NOT",
-        "TRUE", "FALSE", "INT", "FLOAT", "BOOL", "STR",
+        "IDENT", "INT_LIT", "FLOAT_LIT", "CHAR_LIT", "STR_LIT",
+        "TASK", "RETURN", "IF", "ELIF", "ELSE", "WHILE", "FOR", "IN",
+        "BREAK", "CONTINUE", "SAY", "AND", "OR", "NOT",
+        "TRUE", "FALSE", "TYPE", "VOID",
+        "SWITCH", "CASE", "DEFAULT",
         "+", "-", "*", "/", "%",
         "=", "+=", "-=", "*=", "/=", "%=",
         "==", "!=", "<", ">", "<=", ">=",
-        "->", "(", ")", ",",
+        "->", "!", "(", ")", ",",
         "NEWLINE", "INDENT", "DEDENT", "EOF"};
     return names[static_cast<int>(kind)];
 }
@@ -26,15 +27,23 @@ const std::unordered_map<std::string, TokenKind> KEYWORDS = {
     {"TASK", TokenKind::KwTask},     {"RETURN", TokenKind::KwReturn},
     {"IF", TokenKind::KwIf},         {"ELIF", TokenKind::KwElif},
     {"ELSE", TokenKind::KwElse},     {"WHILE", TokenKind::KwWhile},
-    {"DO", TokenKind::KwDo},         {"FOR", TokenKind::KwFor},
+    {"FOR", TokenKind::KwFor},
     {"IN", TokenKind::KwIn},         {"BREAK", TokenKind::KwBreak},
     {"CONTINUE", TokenKind::KwContinue},
-    {"SAY", TokenKind::KwSay},       {"SAYF", TokenKind::KwSayf},
+    {"SAY", TokenKind::KwSay},       {"VOID", TokenKind::KwVoid},
+    {"SWITCH", TokenKind::KwSwitch}, {"CASE", TokenKind::KwCase},
+    {"DEFAULT", TokenKind::KwDefault},
     {"AND", TokenKind::KwAnd},       {"OR", TokenKind::KwOr},
     {"NOT", TokenKind::KwNot},       {"TRUE", TokenKind::KwTrue},
-    {"FALSE", TokenKind::KwFalse},   {"INT", TokenKind::KwInt},
-    {"FLOAT", TokenKind::KwFloat},   {"BOOL", TokenKind::KwBool},
-    {"STR", TokenKind::KwStr}};
+    {"FALSE", TokenKind::KwFalse},
+    {"INT", TokenKind::TypeName},    {"INT8", TokenKind::TypeName},
+    {"INT16", TokenKind::TypeName},  {"INT32", TokenKind::TypeName},
+    {"INT64", TokenKind::TypeName},  {"UINT8", TokenKind::TypeName},
+    {"UINT16", TokenKind::TypeName}, {"UINT32", TokenKind::TypeName},
+    {"UINT64", TokenKind::TypeName}, {"FLOAT", TokenKind::TypeName},
+    {"FLOAT32", TokenKind::TypeName}, {"FLOAT64", TokenKind::TypeName},
+    {"BOOL", TokenKind::TypeName},   {"STR", TokenKind::TypeName},
+    {"CHAR", TokenKind::TypeName}};
 
 // longer operators must come first
 const std::pair<const char*, TokenKind> OPERATORS[] = {
@@ -48,7 +57,7 @@ const std::pair<const char*, TokenKind> OPERATORS[] = {
     {"%", TokenKind::Percent},        {"=", TokenKind::Assign},
     {"<", TokenKind::Less},           {">", TokenKind::Greater},
     {"(", TokenKind::LParen},         {")", TokenKind::RParen},
-    {",", TokenKind::Comma}};
+    {",", TokenKind::Comma},          {"!", TokenKind::Bang}};
 
 bool isDigit(char c) { return c >= '0' && c <= '9'; }
 bool isNameStart(char c) {
@@ -186,8 +195,8 @@ private:
 
         if (!isFloat) {
             errno = 0;
-            std::strtoll(text.c_str(), nullptr, 10);
-            if (errno == ERANGE) fail("number too large for INT: " + text);
+            std::strtoull(text.c_str(), nullptr, 10);
+            if (errno == ERANGE) fail("number too large: " + text);
         }
         add(isFloat ? TokenKind::FloatLiteral : TokenKind::IntLiteral, text);
     }
@@ -219,7 +228,14 @@ private:
             }
             value += c;
         }
-        add(TokenKind::StringLiteral, value);
+        if (quote == '"') {
+            add(TokenKind::StringLiteral, value);
+            return;
+        }
+        // '...' is exactly one ASCII character
+        if (value.size() != 1 || static_cast<unsigned char>(value[0]) > 127)
+            fail("'...' holds one ASCII CHAR, use \"...\" for text");
+        add(TokenKind::CharLiteral, value);
     }
 
     void lexOperator() {

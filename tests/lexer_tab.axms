@@ -1,4 +1,0 @@
-TASK dua(INT a) -> INT
-	RETURN a * 2
-
-SAY dua(4) // komentar
