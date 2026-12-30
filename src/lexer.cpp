@@ -16,8 +16,8 @@ const char* tokenName(TokenKind kind) {
         "+", "-", "*", "/", "%",
         "=", "+=", "-=", "*=", "/=", "%=",
         "==", "!=", "<", ">", "<=", ">=",
-        "->", "!", "(", ")", ",",
-        "NEWLINE", "INDENT", "DEDENT", "EOF"};
+        "->", "!", "(", ")", "{", "}", ",", ";",
+        "end of file"};
     return names[static_cast<int>(kind)];
 }
 
@@ -57,7 +57,9 @@ const std::pair<const char*, TokenKind> OPERATORS[] = {
     {"%", TokenKind::Percent},        {"=", TokenKind::Assign},
     {"<", TokenKind::Less},           {">", TokenKind::Greater},
     {"(", TokenKind::LParen},         {")", TokenKind::RParen},
-    {",", TokenKind::Comma},          {"!", TokenKind::Bang}};
+    {",", TokenKind::Comma},          {"!", TokenKind::Bang},
+    {"{", TokenKind::LBrace},         {"}", TokenKind::RBrace},
+    {";", TokenKind::Semicolon}};
 
 bool isDigit(char c) { return c >= '0' && c <= '9'; }
 bool isNameStart(char c) {
@@ -72,15 +74,25 @@ public:
     std::vector<Token> run() {
         if (src.compare(0, 3, "\xEF\xBB\xBF") == 0) pos = 3;  // UTF-8 BOM
 
+        // line breaks and indentation are only spacing: ; and { } give the structure
         while (pos < src.size()) {
-            if (parens == 0 && !startLine()) continue;
-            lexLine();
-        }
-
-        if (parens > 0) fail("missing ')'");
-        while (depth > 0) {
-            add(TokenKind::Dedent);
-            --depth;
+            const char c = peek();
+            if (c == '\n') {
+                ++pos;
+                ++line;
+            } else if (c == ' ' || c == '\t' || c == '\r') {
+                ++pos;
+            } else if (c == '/' && peek(1) == '/') {
+                while (pos < src.size() && peek() != '\n') ++pos;
+            } else if (isDigit(c)) {
+                lexNumber();
+            } else if (isNameStart(c)) {
+                lexName();
+            } else if (c == '"' || c == '\'') {
+                lexString(c);
+            } else {
+                lexOperator();
+            }
         }
         add(TokenKind::EndOfFile);
         return tokens;
@@ -91,9 +103,6 @@ private:
     std::vector<Token> tokens;
     size_t pos = 0;
     int line = 1;
-    int depth = 0;
-    int parens = 0;
-    char indentChar = 0;  // ' ' or '\t', decided by the first indented line
 
     [[noreturn]] void fail(const std::string& message) const {
         throw CompileError(line, message);
@@ -105,79 +114,6 @@ private:
 
     char peek(size_t offset = 0) const {
         return pos + offset < src.size() ? src[pos + offset] : '\0';
-    }
-
-    bool atLineEnd() const {
-        return pos >= src.size() || peek() == '\n' || peek() == '\r' ||
-               (peek() == '/' && peek(1) == '/');
-    }
-
-    void skipToNextLine() {
-        while (pos < src.size() && src[pos] != '\n') ++pos;
-        if (pos < src.size()) {
-            ++pos;
-            ++line;
-        }
-    }
-
-    // Handles indentation. Returns false for blank and comment-only lines.
-    bool startLine() {
-        const size_t start = pos;
-        while (peek() == ' ' || peek() == '\t') ++pos;
-        const std::string indent = src.substr(start, pos - start);
-
-        if (atLineEnd()) {
-            skipToNextLine();
-            return false;
-        }
-
-        int level = 0;
-        if (!indent.empty()) {
-            if (indent.find_first_not_of(indent[0]) != std::string::npos)
-                fail("TAB and spaces are mixed in one line");
-            if (indentChar == 0) indentChar = indent[0];
-            if (indent[0] != indentChar)
-                fail("this file mixes TAB and space indentation");
-
-            if (indentChar == ' ') {
-                if (indent.size() % 2 != 0)
-                    fail("indentation must be a multiple of 2 spaces");
-                level = static_cast<int>(indent.size() / 2);
-            } else {
-                level = static_cast<int>(indent.size());
-            }
-        }
-
-        if (level > depth + 1) fail("indented more than one level");
-        if (level > depth) {
-            add(TokenKind::Indent);
-            ++depth;
-        }
-        while (level < depth) {
-            add(TokenKind::Dedent);
-            --depth;
-        }
-        return true;
-    }
-
-    void lexLine() {
-        while (!atLineEnd()) {
-            const char c = peek();
-            if (c == ' ' || c == '\t') {
-                ++pos;
-            } else if (isDigit(c)) {
-                lexNumber();
-            } else if (isNameStart(c)) {
-                lexName();
-            } else if (c == '"' || c == '\'') {
-                lexString(c);
-            } else {
-                lexOperator();
-            }
-        }
-        // inside parentheses a statement continues on the next line
-        if (parens == 0) add(TokenKind::Newline);
-        skipToNextLine();
     }
 
     void lexNumber() {
@@ -242,9 +178,6 @@ private:
         for (const auto& op : OPERATORS) {
             const std::string text = op.first;
             if (src.compare(pos, text.size(), text) != 0) continue;
-            if (op.second == TokenKind::LParen) ++parens;
-            if (op.second == TokenKind::RParen && --parens < 0)
-                fail("unexpected ')'");
             pos += text.size();
             add(op.second, text);
             return;

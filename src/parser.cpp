@@ -33,7 +33,6 @@ public:
     // used for {...} inside SAYF
     ExprPtr wholeExpression() {
         ExprPtr e = expression();
-        expect(TokenKind::Newline, "end of expression");
         expect(TokenKind::EndOfFile, "end of expression");
         return e;
     }
@@ -98,10 +97,12 @@ private:
     }
 
     Block block() {
-        expect(TokenKind::Newline, "end of line");
-        expect(TokenKind::Indent, "an indented block");
+        expect(TokenKind::LBrace, "'{'");
         Block result;
-        while (!match(TokenKind::Dedent)) result.push_back(statement());
+        while (!match(TokenKind::RBrace)) {
+            if (check(TokenKind::EndOfFile)) fail("missing '}'");
+            result.push_back(statement());
+        }
         return result;
     }
 
@@ -112,7 +113,12 @@ private:
         return s;
     }
 
-    void endLine() { expect(TokenKind::Newline, "end of line"); }
+    // every simple statement ends with ;
+    void endStatement() {
+        if (match(TokenKind::Semicolon)) return;
+        // report the line where the ; is missing, not the line after it
+        throw CompileError(tokens[pos > 0 ? pos - 1 : 0].line, "missing ';'");
+    }
 
     StmtPtr statement() {
         const int line = cur().line;
@@ -131,17 +137,19 @@ private:
             case TokenKind::KwFor: {
                 advance();
                 auto s = make(Stmt::Kind::For, line);
+                expect(TokenKind::LParen, "'(' after FOR");
                 s->name = expect(TokenKind::Identifier, "loop variable").text;
                 expect(TokenKind::KwIn, "IN");
                 s->expr = expression();
+                expect(TokenKind::RParen, "')'");
                 s->body = block();
                 return s;
             }
             case TokenKind::KwReturn: {
                 advance();
                 auto s = make(Stmt::Kind::Return, line);
-                if (!check(TokenKind::Newline)) s->expr = expression();
-                endLine();
+                if (!check(TokenKind::Semicolon)) s->expr = expression();
+                endStatement();
                 return s;
             }
             case TokenKind::KwBreak:
@@ -149,7 +157,7 @@ private:
                 auto s = make(check(TokenKind::KwBreak) ? Stmt::Kind::Break
                                                         : Stmt::Kind::Continue, line);
                 advance();
-                endLine();
+                endStatement();
                 return s;
             }
             case TokenKind::KwSay:
@@ -177,7 +185,7 @@ private:
             s->name = expect(TokenKind::Identifier, "variable name").text;
             expect(TokenKind::Assign, "'=' (a variable needs a start value)");
             s->expr = expression();
-            endLine();
+            endStatement();
             return s;
         }
 
@@ -188,7 +196,7 @@ private:
             s->name = advance().text;
             s->op = advance().text;
             s->expr = expression();
-            endLine();
+            endStatement();
             return s;
         }
 
@@ -196,11 +204,11 @@ private:
         s->expr = expression();
         if (s->expr->kind != Expr::Kind::Call)
             throw CompileError(line, "this line does nothing");
-        endLine();
+        endStatement();
         return s;
     }
 
-    // IF (x) and WHILE (x): the parentheses are required
+    // IF (x), WHILE (x), SWITCH (x), CASE (x): the parentheses are required
     ExprPtr condition(const std::string& keyword) {
         expect(TokenKind::LParen, "'(' after " + keyword);
         ExprPtr e = expression();
@@ -223,18 +231,17 @@ private:
 
     StmtPtr switchStatement() {
         auto s = make(Stmt::Kind::Switch, advance().line);
-        s->expr = expression();
-        expect(TokenKind::Newline, "end of line");
-        expect(TokenKind::Indent, "indented CASE lines");
+        s->expr = condition("SWITCH");
+        expect(TokenKind::LBrace, "'{'");
         while (check(TokenKind::KwCase)) {
             auto c = make(Stmt::Kind::Case, advance().line);
-            c->expr = expression();
+            c->expr = condition("CASE");
             c->body = block();
             s->body.push_back(std::move(c));
         }
         if (s->body.empty()) fail("SWITCH needs at least one CASE");
         if (match(TokenKind::KwDefault)) s->elseBody = block();
-        expect(TokenKind::Dedent, "CASE, DEFAULT, or the end of SWITCH");
+        expect(TokenKind::RBrace, "CASE, DEFAULT, or '}'");
         return s;
     }
 
@@ -253,7 +260,7 @@ private:
                 s->parts.push_back(expression());
         } while (match(TokenKind::Comma));
         expect(TokenKind::RParen, "')'");
-        endLine();
+        endStatement();
         return s;
     }
 

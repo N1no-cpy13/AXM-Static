@@ -1,12 +1,18 @@
 // Variables, constants, and text
-INT! MAX_HP = 100
-INT hp = 80
-FLOAT speed = 2.5
-BOOL alive = TRUE
-CHAR grade = 'A'
-STR name = "hero"
+INT! MAX_HP = 100;
+INT hp = 80;
+FLOAT speed = 2.5;
+BOOL alive = TRUE;
+CHAR grade = 'A';
+STR name = "hero";
 
-hp += 15
-SAY("{name}: {hp}/{MAX_HP} hp")
-SAY("speed", speed, "alive", alive, "grade", grade)
-SAY("braces are written like {{this}}")
+hp += 15;
+SAY("{name}: {hp}/{MAX_HP} hp");
+SAY("speed", speed, "alive", alive, "grade", grade);
+SAY("braces are written like {{this}}");
+
+// a statement ends at ; so it can span several lines
+INT total = 1 +
+            2 +
+            3;
+SAY("total =", total);

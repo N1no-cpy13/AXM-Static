@@ -14,9 +14,8 @@ enum class TokenKind {
     Plus, Minus, Star, Slash, Percent,
     Assign, PlusAssign, MinusAssign, StarAssign, SlashAssign, PercentAssign,
     Equal, NotEqual, Less, Greater, LessEqual, GreaterEqual,
-    Arrow, Bang, LParen, RParen, Comma,
-    // layout
-    Newline, Indent, Dedent, EndOfFile
+    Arrow, Bang, LParen, RParen, LBrace, RBrace, Comma, Semicolon,
+    EndOfFile
 };
 
 struct Token {
