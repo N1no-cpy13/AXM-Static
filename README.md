@@ -4,6 +4,11 @@ A statically typed, compiled variant of the AXM scripting language from Axiom-2D
 
 > **Status:** experimental (v0). The language may change.
 
+> [!WARNING]
+> **Linux only for now.** AXM Static has only been tested on Linux.
+> Native Windows is not supported yet, and macOS is untested.
+> Windows users can try WSL, which is also untested.
+
 The dynamically typed, Python-based AXM is a separate project: [Axiom-2D](https://github.com/N1no-cpy13/Axiom-2D).
 
 ## Requirements
