@@ -53,13 +53,16 @@ Compiled programs are linked against a small runtime inside the `build/` folder,
 `hello.axms`:
 
 ```
-TASK factorial(INT n) -> INT
-  IF (n <= 1)
-    RETURN 1
-  RETURN n * factorial(n - 1)
+TASK factorial(INT n) -> INT {
+    IF (n <= 1) {
+        RETURN 1;
+    }
+    RETURN n * factorial(n - 1);
+}
 
-FOR i IN 5
-  SAY("{i}! = {factorial(i)}")
+FOR (i IN 5) {
+    SAY("{i}! = {factorial(i)}");
+}
 ```
 
 ```bash
@@ -76,11 +79,12 @@ FOR i IN 5
 
 ## Language
 
+- Blocks use `{ }` and statements end with `;`, so one statement can span several lines
 - Static types, always written explicitly: `INT8`-`INT64`, `UINT8`-`UINT64`, `FLOAT32`, `FLOAT64`, `BOOL`, `CHAR`, `STR` (`INT` and `FLOAT` are 64-bit)
 - No automatic conversions
 - Constants with `!`, such as `INT! MAX = 10`
 - `TASK` functions, with `-> VOID` for those that return nothing
-- `IF (..)` / `ELIF (..)` / `ELSE`, `WHILE (..)`, `FOR`, `SWITCH`
+- `IF (..)` / `ELIF (..)` / `ELSE`, `WHILE (..)`, `FOR (..)`, `SWITCH (..)`
 - `SAY(...)` with `{value}` inside text, and `SLEEP(seconds)`
 
 The full rules are in [docs/v0.md](docs/v0.md).
@@ -99,4 +103,3 @@ tests/       example programs you can run
 - Very deep recursion crashes without a clear message.
 - No lists, classes, imports or garbage collector yet.
 - Tasks cannot read top-level variables or constants.
-- Tested on Linux only.
