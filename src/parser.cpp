@@ -70,34 +70,25 @@ private:
         return advance();
     }
 
-    // INT, INT?, LIST(INT), LIST(INT)?, DICT(STR, INT), DICT(STR, INT)?
+    // INT, INT?, LIST(T), DICT(K, T), and any of them with ?
     Type type() {
-        if (match(TokenKind::KwDict)) {
+        Type result;
+        if (match(TokenKind::KwList)) {
+            expect(TokenKind::LParen, "'(' after LIST");
+            result = Type::listOf(type());
+            expect(TokenKind::RParen, "')'");
+        } else if (match(TokenKind::KwDict)) {
             expect(TokenKind::LParen, "'(' after DICT");
             const Type key = scalarType();
             if (key == Type::Float32 || key == Type::Float64)
                 fail("a DICT key cannot be a floating point number");
+            if (check(TokenKind::Question)) fail("a DICT key cannot be NULL");
             expect(TokenKind::Comma, "',' between key and value type");
-            Type result = scalarType();
-            if (check(TokenKind::Question)) fail("a DICT cannot hold NULL");
+            result = Type::dictOf(key, type());
             expect(TokenKind::RParen, "')'");
-            result.dict = true;
-            result.key = key.kind;
-            result.nullable = match(TokenKind::Question);
-            return result;
+        } else {
+            result = scalarType();
         }
-        if (match(TokenKind::KwList)) {
-            expect(TokenKind::LParen, "'(' after LIST");
-            // LIST(LIST(INT)) nests
-            Type result = check(TokenKind::KwList) ? type() : scalarType();
-            if (result.nullable || check(TokenKind::Question))
-                fail("a LIST cannot hold NULL");
-            expect(TokenKind::RParen, "')'");
-            result = result.listOf();
-            result.nullable = match(TokenKind::Question);
-            return result;
-        }
-        Type result = scalarType();
         result.nullable = match(TokenKind::Question);
         return result;
     }
@@ -173,6 +164,8 @@ private:
                 s->name = expect(TokenKind::Identifier, "loop variable").text;
                 expect(TokenKind::KwIn, "IN");
                 s->expr = expression();
+                if (match(TokenKind::KwIndex))
+                    s->indexName = expect(TokenKind::Identifier, "index variable").text;
                 expect(TokenKind::RParen, "')'");
                 s->body = block();
                 return s;
@@ -196,6 +189,10 @@ private:
                 return say();
             case TokenKind::KwSwitch:
                 return switchStatement();
+            case TokenKind::KwAttempt:
+                return attemptStatement();
+            case TokenKind::KwOtherwise:
+                fail("OTHERWISE is only allowed after ATTEMPT { }");
             case TokenKind::KwCase:
             case TokenKind::KwDefault:
                 fail(found() + " is only allowed inside SWITCH");
@@ -208,6 +205,9 @@ private:
         if (check(TokenKind::Identifier) && cur().text == "SAYF" &&
             next().kind == TokenKind::StringLiteral)
             fail("SAYF was removed, SAY(\"...{x}...\") does the same");
+        if (check(TokenKind::Identifier) && cur().text == "TASK" &&
+            next().kind == TokenKind::Identifier)
+            fail("TASK was renamed to CUE");
 
         // INT x = 5, INT! x = 5, LIST(INT) x = []   (but INT(x) is a conversion)
         if (check(TokenKind::KwList) || check(TokenKind::KwDict) ||
@@ -223,7 +223,7 @@ private:
         }
 
         ExprPtr e = expression();
-        if (cur().kind >= TokenKind::Assign && cur().kind <= TokenKind::PercentAssign) {
+        if (cur().kind >= TokenKind::Assign && cur().kind <= TokenKind::ShiftRightAssign) {
             auto s = make(Stmt::Kind::Assign, line);
             if (e->kind == Expr::Kind::Name) {
                 s->name = e->text;
@@ -273,6 +273,20 @@ private:
         return s;
     }
 
+    // ATTEMPT { } OTHERWISE (message, line) { }
+    StmtPtr attemptStatement() {
+        auto s = make(Stmt::Kind::Attempt, advance().line);
+        s->body = block();
+        expect(TokenKind::KwOtherwise, "OTHERWISE after ATTEMPT { }");
+        expect(TokenKind::LParen, "'(' after OTHERWISE");
+        s->name = expect(TokenKind::Identifier, "a name for the error message").text;
+        expect(TokenKind::Comma, "',' then a name for the line number");
+        s->indexName = expect(TokenKind::Identifier, "a name for the line number").text;
+        expect(TokenKind::RParen, "')'");
+        s->elseBody = block();
+        return s;
+    }
+
     StmtPtr switchStatement() {
         auto s = make(Stmt::Kind::Switch, advance().line);
         s->expr = condition("SWITCH");
@@ -296,51 +310,52 @@ private:
         do {
             if (!s->parts.empty())
                 s->parts.push_back(makeExpr(Expr::Kind::Str, " ", s->line));
-            // a text written directly in SAY may contain {expressions}
-            if (check(TokenKind::StringLiteral) &&
-                (next().kind == TokenKind::Comma || next().kind == TokenKind::RParen))
-                sayText(*s, advance().text);
-            else
-                s->parts.push_back(expression());
+            s->parts.push_back(expression());
         } while (match(TokenKind::Comma));
         expect(TokenKind::RParen, "')'");
         endStatement();
         return s;
     }
 
-    void sayText(Stmt& s, const std::string& text) {
+    // every "..." may contain {expressions}; {{ and }} are plain braces
+    ExprPtr text(const std::string& source, int line) {
+        auto joined = makeExpr(Expr::Kind::Text, "text", line);
         std::string plain;
+        bool inserted = false;
         const auto flush = [&] {
             if (!plain.empty())
-                s.parts.push_back(makeExpr(Expr::Kind::Str, plain, s.line));
+                joined->args.push_back(makeExpr(Expr::Kind::Str, plain, line));
             plain.clear();
         };
-        for (size_t i = 0; i < text.size(); ++i) {
-            const char c = text[i];
-            if ((c == '{' || c == '}') && i + 1 < text.size() && text[i + 1] == c) {
-                plain += c;  // {{ and }} print one brace
+        for (size_t i = 0; i < source.size(); ++i) {
+            const char c = source[i];
+            if ((c == '{' || c == '}') && i + 1 < source.size() && source[i + 1] == c) {
+                plain += c;
                 ++i;
             } else if (c == '}') {
-                throw CompileError(s.line, "'}' without '{' in SAY, write '}}' to print it");
+                throw CompileError(line, "'}' without '{' in a STR, write '}}' for a brace");
             } else if (c == '{') {
-                const size_t close = text.find('}', i);
+                const size_t close = source.find('}', i);
                 if (close == std::string::npos)
-                    throw CompileError(s.line, "'{' is not closed in SAY, write '{{' to print it");
+                    throw CompileError(line, "'{' is not closed in a STR, write '{{' for a brace");
                 flush();
-                s.parts.push_back(
-                    interpolation(text.substr(i + 1, close - i - 1), s.line));
+                joined->args.push_back(
+                    interpolation(source.substr(i + 1, close - i - 1), line));
+                inserted = true;
                 i = close;
             } else {
                 plain += c;
             }
         }
+        if (!inserted) return makeExpr(Expr::Kind::Str, plain, line);
         flush();
+        return joined;
     }
 
     ExprPtr interpolation(const std::string& code, int line) {
         const size_t first = code.find_first_not_of(" \t");
         if (first == std::string::npos)
-            throw CompileError(line, "empty {} in SAY");
+            throw CompileError(line, "empty {} in a STR");
         try {
             std::vector<Token> inner = lex(code.substr(first));
             for (Token& t : inner) t.line = line;
@@ -394,11 +409,48 @@ private:
         return cur().kind >= TokenKind::Equal && cur().kind <= TokenKind::GreaterEqual;
     }
 
-    ExprPtr comparison() {
+    // weakest first: |  ^  &  << >>  (all bind tighter than comparisons)
+    ExprPtr bitOr() {
+        ExprPtr left = bitXor();
+        while (check(TokenKind::Pipe)) {
+            const Token& op = advance();
+            left = binary(op, std::move(left), bitXor());
+        }
+        return left;
+    }
+
+    ExprPtr bitXor() {
+        ExprPtr left = bitAnd();
+        while (check(TokenKind::Caret)) {
+            const Token& op = advance();
+            left = binary(op, std::move(left), bitAnd());
+        }
+        return left;
+    }
+
+    ExprPtr bitAnd() {
+        ExprPtr left = shift();
+        while (check(TokenKind::Amp)) {
+            const Token& op = advance();
+            left = binary(op, std::move(left), shift());
+        }
+        return left;
+    }
+
+    ExprPtr shift() {
         ExprPtr left = sum();
-        if (atComparison()) {
+        while (check(TokenKind::ShiftLeft) || check(TokenKind::ShiftRight)) {
             const Token& op = advance();
             left = binary(op, std::move(left), sum());
+        }
+        return left;
+    }
+
+    ExprPtr comparison() {
+        ExprPtr left = bitOr();
+        if (atComparison()) {
+            const Token& op = advance();
+            left = binary(op, std::move(left), bitOr());
             if (atComparison()) fail("comparisons cannot be chained, use AND");
         }
         return left;
@@ -424,7 +476,7 @@ private:
     }
 
     ExprPtr factor() {
-        if (check(TokenKind::Minus)) {
+        if (check(TokenKind::Minus) || check(TokenKind::Tilde)) {
             const Token& op = advance();
             return unary(op, factor());
         }
@@ -480,7 +532,7 @@ private:
                 return makeExpr(Expr::Kind::Char, t.text, t.line);
             case TokenKind::StringLiteral:
                 advance();
-                return makeExpr(Expr::Kind::Str, t.text, t.line);
+                return text(t.text, t.line);
             case TokenKind::KwTrue:
             case TokenKind::KwFalse:
                 advance();

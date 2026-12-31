@@ -1,0 +1,11 @@
+// printing collections, number <-> STR <-> CHAR, hex and binary literals
+SAY([1, 2, 3], [[1.5], []], ["a", "b"], ['c'], [TRUE]);
+SAY({"one": 1, "two": 2});
+
+INT n = INT("-42");
+FLOAT f = FLOAT("2.5");
+UINT8 small = UINT8("200");
+SAY(n + 1, f * 2.0, small);
+
+SAY(INT('A'), CHAR(66), CHAR(INT('a') ^ 32));
+SAY(0xFF, 0b1010, 0xF0 | 0b0001);

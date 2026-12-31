@@ -5,41 +5,54 @@
 #include <string>
 #include <vector>
 
-// A type is a base kind, optionally in a LIST or DICT, optionally nullable (?).
-// Void: a CUE without "->"
-// INT is Int64 and FLOAT is Float64
+// A type is a base kind, possibly nullable (written with ?).
+// LIST and DICT describe their content with another Type, so they nest freely.
+// Void: a CUE without "->". INT is Int64 and FLOAT is Float64.
 struct Type {
     enum Kind {
         Void,
         Int8, Int16, Int32, Int64,
         UInt8, UInt16, UInt32, UInt64,
         Float32, Float64,
-        Bool, Char, Str
+        Bool, Char, Str,
+        List, Dict
     };
-    Kind kind;      // the item or value type for LIST and DICT
-    int list;       // how many LIST( ) wrap kind, 0 for none
-    bool nullable;  // may also hold NULL
-    bool dict = false;  // DICT(key, kind)
-    Kind key = Void;
+    Kind kind;
+    bool nullable = false;             // may also hold NULL
+    Kind key = Void;                   // DICT key
+    std::shared_ptr<const Type> item;  // LIST item or DICT value
 
-    Type(Kind kind_ = Void, int list_ = 0, bool nullable_ = false)
-        : kind(kind_), list(list_), nullable(nullable_) {}
+    Type(Kind kind_ = Void) : kind(kind_) {}
 
-    Type element() const { return Type(kind, list > 1 ? list - 1 : 0); }
-    Type listOf() const { Type t = *this; ++t.list; t.nullable = false; return t; }
+    static Type listOf(const Type& item_) {
+        Type t(List);
+        t.item = std::make_shared<const Type>(item_);
+        return t;
+    }
+    static Type dictOf(const Type& key_, const Type& value_) {
+        Type t(Dict);
+        t.key = key_.kind;
+        t.item = std::make_shared<const Type>(value_);
+        return t;
+    }
+
+    bool isList() const { return kind == List; }
+    bool isDict() const { return kind == Dict; }
+    Type element() const { return *item; }
     Type keyType() const { return Type(key); }
     Type orNull() const { Type t = *this; t.nullable = true; return t; }
     Type notNull() const { Type t = *this; t.nullable = false; return t; }
-    bool plain() const { return !list && !dict && !nullable; }
+    bool plain() const { return !nullable; }
     // lives on the heap, so it has to be copied and freed
-    bool managed() const { return list || dict || kind == Str; }
+    bool managed() const { return kind == Str || kind == List || kind == Dict; }
 };
 
-inline bool operator==(Type a, Type b) {
-    return a.kind == b.kind && a.list == b.list && a.nullable == b.nullable &&
-           a.dict == b.dict && a.key == b.key;
+inline bool operator==(const Type& a, const Type& b) {
+    if (a.kind != b.kind || a.nullable != b.nullable || a.key != b.key) return false;
+    if (!a.item || !b.item) return !a.item && !b.item;
+    return *a.item == *b.item;
 }
-inline bool operator!=(Type a, Type b) { return !(a == b); }
+inline bool operator!=(const Type& a, const Type& b) { return !(a == b); }
 
 inline bool isSigned(Type t) { return t.plain() && t.kind >= Type::Int8 && t.kind <= Type::Int64; }
 inline bool isUnsigned(Type t) { return t.plain() && t.kind >= Type::UInt8 && t.kind <= Type::UInt64; }
@@ -66,7 +79,8 @@ struct Expr {
         List,    // [a, b, c]
         Dict,    // {k1: v1, k2: v2}  args: k1, v1, k2, v2
         Index,   // args[0][args[1]]
-        Method   // args[0].text(args[1...])
+        Method,  // args[0].text(args[1...])
+        Text     // "a {x} b": the pieces to join
     };
     Kind kind;
     std::string text;           // literal, name, operator, function, or method
@@ -82,7 +96,7 @@ using Block = std::vector<StmtPtr>;
 struct Stmt {
     enum class Kind {
         VarDecl, Assign, If, While, For, Return, Break, Continue,
-        Say, Switch, Case, Expression
+        Say, Switch, Case, Attempt, Expression
     };
     Kind kind;
     int line;
@@ -91,6 +105,7 @@ struct Stmt {
     std::string name;            // VarDecl, Assign, For
     std::string op;              // Assign: =, +=, ...
     ExprPtr expr;                // value, condition, limit, or subject (null: bare RETURN)
+    std::string indexName;       // For: the variable after INDEX, may be empty
     ExprPtr target;              // Assign: set for name[i] = ..., name[i][j] = ...
     std::vector<ExprPtr> parts;  // Say: everything to print, in order
     Block body;                  // Switch: the Case statements

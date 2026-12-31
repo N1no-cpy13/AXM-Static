@@ -12,9 +12,11 @@ const char* tokenName(TokenKind kind) {
         "CUE", "RETURN", "IF", "ELIF", "ELSE", "WHILE", "FOR", "IN",
         "BREAK", "CONTINUE", "SAY", "AND", "OR", "NOT",
         "TRUE", "FALSE", "TYPE", "VOID",
-        "SWITCH", "CASE", "DEFAULT", "LIST", "NULL", "DICT",
+        "SWITCH", "CASE", "DEFAULT", "LIST", "NULL", "DICT", "INDEX", "ATTEMPT", "OTHERWISE",
         "+", "-", "*", "/", "%",
+        "&", "|", "^", "~", "<<", ">>",
         "=", "+=", "-=", "*=", "/=", "%=",
+        "&=", "|=", "^=", "<<=", ">>=",
         "==", "!=", "<", ">", "<=", ">=",
         "->", "!", "(", ")", "{", "}", ",", ";", "[", "]", ".", "?", ":",
         "end of file"};
@@ -35,6 +37,8 @@ const std::unordered_map<std::string, TokenKind> KEYWORDS = {
     {"DEFAULT", TokenKind::KwDefault},
     {"LIST", TokenKind::KwList},     {"NULL", TokenKind::KwNull},
     {"DICT", TokenKind::KwDict},
+    {"INDEX", TokenKind::KwIndex},
+    {"ATTEMPT", TokenKind::KwAttempt}, {"OTHERWISE", TokenKind::KwOtherwise},
     {"AND", TokenKind::KwAnd},       {"OR", TokenKind::KwOr},
     {"NOT", TokenKind::KwNot},       {"TRUE", TokenKind::KwTrue},
     {"FALSE", TokenKind::KwFalse},
@@ -49,6 +53,12 @@ const std::unordered_map<std::string, TokenKind> KEYWORDS = {
 
 // longer operators must come first
 const std::pair<const char*, TokenKind> OPERATORS[] = {
+    {"<<=", TokenKind::ShiftLeftAssign}, {">>=", TokenKind::ShiftRightAssign},
+    {"<<", TokenKind::ShiftLeft},     {">>", TokenKind::ShiftRight},
+    {"&=", TokenKind::AmpAssign},     {"|=", TokenKind::PipeAssign},
+    {"^=", TokenKind::CaretAssign},   {"&", TokenKind::Amp},
+    {"|", TokenKind::Pipe},           {"^", TokenKind::Caret},
+    {"~", TokenKind::Tilde},
     {"+=", TokenKind::PlusAssign},    {"-=", TokenKind::MinusAssign},
     {"*=", TokenKind::StarAssign},    {"/=", TokenKind::SlashAssign},
     {"%=", TokenKind::PercentAssign}, {"==", TokenKind::Equal},
@@ -121,7 +131,25 @@ private:
         return pos + offset < src.size() ? src[pos + offset] : '\0';
     }
 
+    // 0xFF and 0b1010, kept as decimal text for the later stages
+    void lexBased(int base) {
+        pos += 2;
+        const size_t start = pos;
+        while (isNameChar(peek())) ++pos;
+        const std::string digits = src.substr(start, pos - start);
+        const char* allowed = base == 16 ? "0123456789abcdefABCDEF" : "01";
+        if (digits.empty() || digits.find_first_not_of(allowed) != std::string::npos ||
+            peek() == '.')
+            fail(std::string("invalid ") + (base == 16 ? "hex" : "binary") + " number");
+        errno = 0;
+        const unsigned long long number = std::strtoull(digits.c_str(), nullptr, base);
+        if (errno == ERANGE) fail("number too large: " + digits);
+        add(TokenKind::IntLiteral, std::to_string(number));
+    }
+
     void lexNumber() {
+        if (peek() == '0' && (peek(1) == 'x' || peek(1) == 'X')) return lexBased(16);
+        if (peek() == '0' && (peek(1) == 'b' || peek(1) == 'B')) return lexBased(2);
         const size_t start = pos;
         bool isFloat = false;
         while (isDigit(peek())) ++pos;

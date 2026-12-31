@@ -1,0 +1,11 @@
+// {expression} works in every STR; {{ and }} are plain braces
+CUE label(STR name, INT hp) -> STR { RETURN "{name}: {hp} hp"; }
+
+INT hp = 40;
+STR line = label("unit", hp + 2);
+SAY(line);
+
+LIST(INT) a = [1, 2];
+STR text = "list = {a}, size = {a.LEN()}, {{braces}}";
+SAY(text);
+SAY(STR(a) + STR(TRUE));

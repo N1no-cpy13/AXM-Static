@@ -1,0 +1,21 @@
+// LIST and DICT inside each other, and NULL inside collections
+DICT(STR, LIST(INT)) groups = {"a": [1, 2], "b": []};
+groups["b"].PUSH(3);
+groups["a"][0] = 10;
+SAY(groups);
+
+LIST(DICT(STR, INT)) rows = [{"id": 1}];
+rows.PUSH({"id": 2});
+rows[0]["id"] += 100;
+SAY(rows, rows[1]["id"]);
+
+LIST(INT?) values = [1, NULL, 3];
+values.PUSH(NULL);
+FOR (value IN values INDEX i) {
+    IF (value == NULL) { SAY("{i}: empty"); }
+    ELSE { SAY("{i}: {value + 1}"); }
+}
+
+DICT(STR, STR?) names = {"first": "x", "last": NULL};
+STR? last = names["last"];
+SAY(last == NULL, names["first"] != NULL, names);

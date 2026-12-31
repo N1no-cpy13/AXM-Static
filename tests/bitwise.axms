@@ -1,0 +1,15 @@
+// bitwise operators: & | ^ ~ << >> and their compound forms
+SAY(12 & 10, 12 | 10, 12 ^ 10, ~5);
+SAY(1 << 4, 256 >> 2, -16 >> 2);
+
+UINT8 byte = 200;
+SAY(~byte, byte << 1, byte >> 3);
+
+INT flags = 0;
+flags |= 1 << 2; SAY(flags);
+flags &= 6; SAY(flags);
+flags ^= 5; SAY(flags);
+flags <<= 3; SAY(flags);
+flags >>= 1; SAY(flags);
+
+IF (flags & 4 == 4) { SAY("bit 2 is set"); }

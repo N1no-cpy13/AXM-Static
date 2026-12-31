@@ -2,14 +2,18 @@
 #include "ast.hpp"
 
 std::string typeName(Type type) {
-    // same order as Type::Kind
+    // same order as Type::Kind, up to Str
     static const char* names[] = {
         "VOID", "INT8", "INT16", "INT32", "INT",
         "UINT8", "UINT16", "UINT32", "UINT64",
         "FLOAT32", "FLOAT", "BOOL", "CHAR", "STR"};
-    std::string name = names[type.kind];
-    for (int i = 0; i < type.list; ++i) name = "LIST(" + name + ")";
-    if (type.dict) name = std::string("DICT(") + names[type.key] + ", " + name + ")";
+    std::string name;
+    if (type.isList())
+        name = "LIST(" + typeName(type.element()) + ")";
+    else if (type.isDict())
+        name = std::string("DICT(") + names[type.key] + ", " + typeName(type.element()) + ")";
+    else
+        name = names[type.kind];
     if (type.nullable) name += "?";
     return name;
 }
@@ -36,6 +40,7 @@ void printExpr(const Expr& e, std::ostream& out) {
             return;
         case Expr::Kind::List:
         case Expr::Kind::Dict:
+        case Expr::Kind::Text:
         case Expr::Kind::Index:
         case Expr::Kind::Method:
         case Expr::Kind::Unary:
@@ -72,13 +77,18 @@ void printStmt(const Stmt& s, int depth, std::ostream& out) {
             break;
         case Stmt::Kind::If: out << "if "; break;
         case Stmt::Kind::While: out << "while "; break;
-        case Stmt::Kind::For: out << "for " << s.name << " in "; break;
+        case Stmt::Kind::For:
+            out << "for " << s.name;
+            if (!s.indexName.empty()) out << " index " << s.indexName;
+            out << " in ";
+            break;
         case Stmt::Kind::Return: out << "return "; break;
         case Stmt::Kind::Break: out << "break"; break;
         case Stmt::Kind::Continue: out << "continue"; break;
         case Stmt::Kind::Say: out << "say "; break;
         case Stmt::Kind::Switch: out << "switch "; break;
         case Stmt::Kind::Case: out << "case "; break;
+        case Stmt::Kind::Attempt: out << "attempt"; break;
         case Stmt::Kind::Expression: break;
     }
     if (s.expr) printExpr(*s.expr, out);
@@ -90,7 +100,8 @@ void printStmt(const Stmt& s, int depth, std::ostream& out) {
 
     printBlock(s.body, depth + 1, out);
     if (!s.elseBody.empty()) {
-        out << pad << (s.kind == Stmt::Kind::Switch ? "default\n" : "else\n");
+        out << pad << (s.kind == Stmt::Kind::Switch ? "default\n"
+                : s.kind == Stmt::Kind::Attempt ? "otherwise\n" : "else\n");
         printBlock(s.elseBody, depth + 1, out);
     }
 }

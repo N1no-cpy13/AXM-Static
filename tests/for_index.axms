@@ -1,0 +1,13 @@
+// FOR with INDEX over LIST, DICT, and STR
+LIST(STR) words = ["alpha", "beta"];
+FOR (word IN words INDEX i) { SAY(i, word); }
+
+DICT(STR, INT) stock = {"apple": 3, "banana": 5};
+FOR (key IN stock INDEX i) { SAY(i, key, stock[key]); }
+
+FOR (letter IN "abc" INDEX i) { SAY(i, letter); }
+
+LIST(LIST(INT)) grid = [[1, 2], [3]];
+FOR (row IN grid INDEX y) {
+    FOR (value IN row INDEX x) { SAY("grid[{y}][{x}] = {value}"); }
+}

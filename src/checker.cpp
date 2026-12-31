@@ -12,21 +12,33 @@
 
 namespace {
 
+bool isBitOp(const std::string& op) {
+    return op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>";
+}
+
 // made only of number literals, so it can take the type of its destination
 bool untyped(const Expr& e) {
     if (e.kind == Expr::Kind::Int || e.kind == Expr::Kind::Float) return true;
-    if (e.kind == Expr::Kind::Unary) return e.text == "-" && untyped(*e.args[0]);
+    if (e.kind == Expr::Kind::Unary) return (e.text == "-" || e.text == "~") && untyped(*e.args[0]);
     if (e.kind != Expr::Kind::Binary) return false;
     const std::string& op = e.text;
     const bool math = op == "+" || op == "-" || op == "*" || op == "/" || op == "%";
-    return math && untyped(*e.args[0]) && untyped(*e.args[1]);
+    return (math || isBitOp(op)) && untyped(*e.args[0]) && untyped(*e.args[1]);
+}
+
+// FAIL("...") never continues
+bool isFail(const Stmt& s) {
+    return s.kind == Stmt::Kind::Expression && s.expr->kind == Expr::Kind::Call &&
+           s.expr->text == "FAIL";
 }
 
 // code after this block is not reached through it
 bool leaves(const Block& b) {
     for (const auto& s : b) {
         if (s->kind == Stmt::Kind::Return || s->kind == Stmt::Kind::Break ||
-            s->kind == Stmt::Kind::Continue)
+            s->kind == Stmt::Kind::Continue || isFail(*s))
+            return true;
+        if (s->kind == Stmt::Kind::Attempt && leaves(s->body) && leaves(s->elseBody))
             return true;
         if (s->kind == Stmt::Kind::If && leaves(s->body) && leaves(s->elseBody))
             return true;
@@ -48,7 +60,8 @@ public:
     void run(Program& program) {
         // collect signatures first, so a task can be called before its definition
         for (const Task& t : program.tasks) {
-            if (t.name == "SLEEP") fail(t.line, "SLEEP is built in");
+            if (t.name == "SLEEP" || t.name == "FAIL")
+                fail(t.line, t.name + " is built in");
             if (!tasks.emplace(t.name, &t).second)
                 fail(t.line, "CUE '" + t.name + "' is defined twice");
         }
@@ -96,7 +109,10 @@ private:
 
     static bool alwaysReturns(const Block& b) {
         for (const auto& s : b) {
-            if (s->kind == Stmt::Kind::Return) return true;
+            if (s->kind == Stmt::Kind::Return || isFail(*s)) return true;
+            if (s->kind == Stmt::Kind::Attempt && alwaysReturns(s->body) &&
+                alwaysReturns(s->elseBody))
+                return true;
             if (s->kind == Stmt::Kind::If && alwaysReturns(s->body) &&
                 alwaysReturns(s->elseBody))
                 return true;
@@ -245,17 +261,22 @@ private:
                 });
                 break;
             case Stmt::Kind::For: {
-                // FOR (i IN n) counts, FOR (x IN list) items, FOR (k IN dict) keys
+                // FOR (i IN n) counts; over a LIST, DICT, or STR it visits items,
+                // keys, or characters, and INDEX names the position
                 s.type = present(*s.expr, Type::Int64);
-                const bool each = s.type.list || s.type.dict;
+                const bool each = s.type.isList() || s.type.isDict() || s.type == Type::Str;
                 if (!each && s.type != Type::Int64)
-                    fail(s.line, "FOR needs an INT, LIST, or DICT, got " + typeName(s.type));
-                const Type item = s.type.list   ? s.type.element()
-                                  : s.type.dict ? s.type.keyType()
+                    fail(s.line, "FOR needs an INT, LIST, DICT, or STR, got " + typeName(s.type));
+                const Type item = s.type.isList()   ? s.type.element()
+                                  : s.type.isDict() ? s.type.keyType()
+                                  : each        ? Type(Type::Char)
                                                 : s.type;
+                if (!each && !s.indexName.empty())
+                    fail(s.line, "INDEX only works when FOR runs over a LIST, DICT, or STR");
                 loop([&] {
                     scopes.emplace_back();
                     declare(s.line, s.name, item);
+                    if (!s.indexName.empty()) declare(s.line, s.indexName, Type::Int64);
                     block(s.body);
                     popScope();
                 });
@@ -263,8 +284,8 @@ private:
             }
             case Stmt::Kind::Switch: {
                 const Type subject = present(*s.expr);
-                if (!isInteger(subject))
-                    fail(s.line, "SWITCH value must be an integer, got " +
+                if (!isInteger(subject) && subject != Type::Char && subject != Type::Str)
+                    fail(s.line, "SWITCH needs an integer, CHAR, or STR, got " +
                                      typeName(subject));
                 const Names before = checked;
                 Names after;
@@ -286,6 +307,26 @@ private:
             }
             case Stmt::Kind::Case:
                 break;  // handled by Switch
+            case Stmt::Kind::Attempt: {
+                // the error may come from any point in the body
+                const Names before = checked;
+                const size_t mark = killed.size();
+                block(s.body);
+                const Names afterBody = checked;
+                checked = before;
+                for (size_t i = mark; i < killed.size(); ++i) checked.erase(killed[i]);
+                scopes.emplace_back();
+                declare(s.line, s.name, Type::Str);
+                declare(s.line, s.indexName, Type::Int64);
+                block(s.elseBody);
+                popScope();
+                if (leaves(s.body)) {
+                    if (leaves(s.elseBody)) checked = before;
+                } else {
+                    checked = leaves(s.elseBody) ? afterBody : both(afterBody, checked);
+                }
+                break;
+            }
             case Stmt::Kind::Return:
                 if (!current) fail(s.line, "RETURN is only allowed inside a CUE");
                 if (current->returnType == Type::Void) {
@@ -302,8 +343,7 @@ private:
                 break;
             case Stmt::Kind::Say:
                 for (ExprPtr& part : s.parts)
-                    if (const Type t = present(*part); t.list || t.dict)
-                        fail(part->line, "SAY cannot print a whole LIST or DICT yet, use FOR");
+                    present(*part);
                 break;
             case Stmt::Kind::Expression:
                 expression(*s.expr);  // a call, may return nothing
@@ -329,8 +369,12 @@ private:
                 fail(s.line, "'" + s.name + "' may be NULL, check it first with IF (" +
                                  s.name + " != NULL)");
         }
+        if (s.target && s.op != "=" && type.nullable)
+            fail(s.line, "this item may be NULL, copy it to a variable and check it first");
         const bool append = s.op == "+=" && type == Type::Str;
-        if (s.op != "=" && !append && !isNumber(type))
+        if (s.op != "=" && isBitOp(s.op.substr(0, s.op.size() - 1))) {
+            if (!isInteger(type)) fail(s.line, s.op + " only works on integers");
+        } else if (s.op != "=" && !append && !isNumber(type))
             fail(s.line, s.op == "+=" ? "+= only works on numbers and STR"
                                       : s.op + " only works on numbers");
         expectType(*s.expr, type, "value of '" + s.name + "'");
@@ -353,8 +397,8 @@ private:
 
     Type expression(Expr& e, Type hint = Type::Void) {
         switch (e.kind) {
-            case Expr::Kind::Int: return e.type = integer(e, hint, false);
-            case Expr::Kind::Float: return e.type = decimal(e, hint);
+            case Expr::Kind::Int: return e.type = integer(e, hint.notNull(), false);
+            case Expr::Kind::Float: return e.type = decimal(e, hint.notNull());
             case Expr::Kind::Char: return e.type = Type::Char;
             case Expr::Kind::Str: return e.type = Type::Str;
             case Expr::Kind::Bool: return e.type = Type::Bool;
@@ -373,6 +417,9 @@ private:
             case Expr::Kind::Dict: return e.type = dict(e, hint);
             case Expr::Kind::Index: return e.type = index(e);
             case Expr::Kind::Method: return e.type = method(e);
+            case Expr::Kind::Text:
+                for (ExprPtr& piece : e.args) present(*piece);
+                return e.type = Type::Str;
             case Expr::Kind::Unary: return e.type = unary(e, hint);
             case Expr::Kind::Binary: return e.type = binary(e, hint);
             case Expr::Kind::Call: return e.type = call(e);
@@ -381,7 +428,7 @@ private:
     }
 
     Type list(Expr& e, Type hint) {
-        Type item = hint.list ? hint.element() : Type();
+        Type item = hint.isList() ? hint.element() : Type();
         if (item == Type::Void) {
             if (e.args.empty()) fail(e.line, "the type of [] is unknown here");
             // an item with a known type decides the type of the literals
@@ -391,48 +438,42 @@ private:
                     first = arg.get();
                     break;
                 }
-            item = present(*first);
-            if (item.dict) fail(e.line, "a DICT inside a LIST is not supported");
+            item = value(*first);
         }
         for (ExprPtr& arg : e.args) expectType(*arg, item, "list item");
-        return item.listOf();
+        return Type::listOf(item);
     }
 
     // a DICT literal, or the type a variable or parameter asks for
     Type dict(Expr& e, Type hint) {
         Type key, item;
-        if (hint.dict) {
+        if (hint.isDict()) {
             key = hint.keyType();
             item = hint.element();
         } else {
             if (e.args.empty()) fail(e.line, "the type of {} is unknown here");
             key = present(*e.args[0]);
-            item = present(*e.args[1]);
-            if (key.list || key.dict || isFloating(key))
+            item = value(*e.args[1]);
+            if (key.managed() ? key != Type::Str : isFloating(key))
                 fail(e.line, "a DICT key must be an integer, STR, CHAR, or BOOL");
-            if (item.list || item.dict)
-                fail(e.line, "a LIST or DICT inside a DICT is not supported");
         }
         for (size_t i = 0; i < e.args.size(); i += 2) {
             expectType(*e.args[i], key, "DICT key");
             expectType(*e.args[i + 1], item, "DICT value");
         }
-        Type result(item.kind);
-        result.dict = true;
-        result.key = key.kind;
-        return result;
+        return Type::dictOf(key, item);
     }
 
     Type index(Expr& e) {
         const Type source = present(*e.args[0]);
-        if (source.dict) {
+        if (source.isDict()) {
             expectType(*e.args[1], source.keyType(), "DICT key");
             return source.element();
         }
-        if (!source.list && source != Type::Str)
+        if (!source.isList() && source != Type::Str)
             fail(e.line, "[ ] only works on a LIST, DICT, or STR, got " + typeName(source));
-        expectType(*e.args[1], Type::Int64, source.list ? "list index" : "STR index");
-        return source.list ? source.element() : Type(Type::Char);
+        expectType(*e.args[1], Type::Int64, source.isList() ? "list index" : "STR index");
+        return source.isList() ? source.element() : Type(Type::Char);
     }
 
     Type method(Expr& e) {
@@ -442,11 +483,11 @@ private:
 
         size_t wanted = 0;
         bool known = false, changes = false;
-        if (source.list) {
+        if (source.isList()) {
             known = name == "LEN" || name == "PUSH" || name == "POP";
             changes = name == "PUSH" || name == "POP";
             wanted = name == "PUSH" ? 1 : 0;
-        } else if (source.dict) {
+        } else if (source.isDict()) {
             known = name == "LEN" || name == "HAS" || name == "REMOVE";
             changes = name == "REMOVE";
             wanted = name == "LEN" ? 0 : 1;
@@ -460,8 +501,9 @@ private:
             fail(e.line, "." + name + "() takes " + std::to_string(wanted) + " value(s)");
 
         if (changes) {  // needs somewhere to keep the change
-            const Expr* root = &target;  // a variable, or a list inside one
-            while (root->kind == Expr::Kind::Index && root->args[0]->type.list)
+            const Expr* root = &target;  // a variable, or something inside one
+            while (root->kind == Expr::Kind::Index &&
+                   (root->args[0]->type.isList() || root->args[0]->type.isDict()))
                 root = root->args[0].get();
             if (root->kind != Expr::Kind::Name)
                 fail(e.line, "." + name + "() needs a variable");
@@ -508,8 +550,12 @@ private:
             return Type::Bool;
         }
         if (operand.kind == Expr::Kind::Int)  // -128 fits in INT8, 128 does not
-            return operand.type = integer(operand, hint, true);
+            return operand.type = integer(operand, hint.notNull(), true);
         const Type type = present(operand, hint);
+        if (e.text == "~") {
+            if (!isInteger(type)) fail(e.line, "'~' needs an integer, got " + typeName(type));
+            return type;
+        }
         if (!isSigned(type) && !isFloating(type))
             fail(e.line, "'-' does not work on " + typeName(type));
         return type;
@@ -543,7 +589,10 @@ private:
 
         // the side with a known type decides the type of the literals
         Type left, right;
-        if (untyped(a) && !untyped(b)) {
+        // numbers and empty [] or {} take their type from the other side
+        const bool empty = (a.kind == Expr::Kind::List || a.kind == Expr::Kind::Dict) &&
+                           a.args.empty();
+        if ((untyped(a) && !untyped(b)) || empty) {
             right = present(b, hint);
             left = present(a, right);
         } else {
@@ -554,12 +603,18 @@ private:
         const std::string pair = typeName(left) + " and " + typeName(right);
         if (left != right)
             fail(e.line, "'" + op + "' cannot mix " + pair + ", convert one side");
-        if (left.list || left.dict) fail(e.line, "comparing a LIST or DICT is not supported");
-        if (op == "==" || op == "!=") {
-            if (left == Type::Str) fail(e.line, "comparing STR is not supported yet");
+        const bool equality = op == "==" || op == "!=";
+        if (left.isList() || left.isDict()) {
+            if (!equality) fail(e.line, "a LIST or DICT only works with == and !=");
             return Type::Bool;
         }
+        if (equality || (compare && (left == Type::Str || left == Type::Char)))
+            return Type::Bool;
         if (op == "+" && left == Type::Str) return Type::Str;
+        if (isBitOp(op)) {
+            if (!isInteger(left)) fail(e.line, "'" + op + "' needs integers, got " + pair);
+            return left;
+        }
         if (!isNumber(left)) fail(e.line, "'" + op + "' needs numbers, got " + pair);
         return compare ? Type::Bool : left;
     }
@@ -583,18 +638,32 @@ private:
         if (target == Type::Str) {  // STR(x)
             if (e.args.size() != 1) fail(e.line, "STR() takes 1 value");
             const Type from = present(*e.args[0]);
-            if (!isNumber(from) && from != Type::Bool && from != Type::Char)
-                fail(e.line, "STR() needs a number, BOOL, or CHAR, got " + typeName(from));
+            if (from == Type::Str) fail(e.line, "STR() of a STR does nothing");
             return target;
         }
-        if (isNumber(target)) {  // conversion such as INT8(x)
+        if (target == Type::Char) {  // CHAR(65)
+            if (e.args.size() != 1) fail(e.line, "CHAR() takes 1 value");
+            const Type from = present(*e.args[0]);
+            if (!isInteger(from))
+                fail(e.line, "CHAR() needs an integer, got " + typeName(from));
+            return target;
+        }
+        if (isNumber(target)) {  // INT8(x), INT("42"), INT('a')
             if (e.args.size() != 1) fail(e.line, e.text + "() takes 1 value");
-            if (!isNumber(present(*e.args[0], target)))
-                fail(e.line, e.text + "() needs a number");
+            const Type from = present(*e.args[0], target);
+            const bool code = from == Type::Char && isInteger(target);
+            if (!isNumber(from) && from != Type::Str && !code)
+                fail(e.line, e.text + "() cannot convert " + typeName(from));
             return target;
         }
         if (target != Type::Void)
             fail(e.line, e.text + "() is not supported yet");
+
+        if (e.text == "FAIL") {
+            if (e.args.size() != 1) fail(e.line, "FAIL() takes 1 value");
+            expectType(*e.args[0], Type::Str, "FAIL() message");
+            return Type::Void;
+        }
 
         if (e.text == "SLEEP") {
             if (e.args.size() != 1) fail(e.line, "SLEEP() takes 1 value");
