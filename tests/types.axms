@@ -1,15 +1,14 @@
-// Sized types and conversions
-INT8 small = 100;
-UINT8 byte = 250;
-INT32 medium = 100000;
-UINT64 huge = 18446744073709551615;
-FLOAT32 ratio = 0.1;
+// number types, BOOL, CHAR, STR, and conversions
+INT8 a = -128; UINT8 b = 255; INT16 c = -32768; UINT16 d = 65535;
+INT32 e = 2147483647; UINT32 f = 4294967295; INT g = -9000000000; UINT64 h = 18446744073709551615;
+SAY(a, b, c, d);
+SAY(e, f);
+SAY(g, h);
 
-SAY(small, byte, medium);
-SAY(huge);
-SAY(ratio);
+FLOAT32 x = 0.1; FLOAT y = 2.5;
+SAY(x, y);
 
-// different types are never mixed, so convert first
-SAY(INT(small) + INT(medium));
-SAY(FLOAT(small) / 8.0);
-SAY(INT(9.9));
+BOOL flag = TRUE; CHAR letter = 'z'; STR text = "text";
+SAY(flag, letter, text);
+
+SAY(INT(y), FLOAT(7), INT8(100));

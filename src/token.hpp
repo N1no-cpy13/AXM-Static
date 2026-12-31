@@ -6,15 +6,16 @@ enum class TokenKind {
     // literals and names
     Identifier, IntLiteral, FloatLiteral, CharLiteral, StringLiteral,
     // keywords
-    KwTask, KwReturn, KwIf, KwElif, KwElse, KwWhile, KwFor, KwIn,
+    KwCue, KwReturn, KwIf, KwElif, KwElse, KwWhile, KwFor, KwIn,
     KwBreak, KwContinue, KwSay, KwAnd, KwOr, KwNot,
     KwTrue, KwFalse, TypeName, KwVoid,
-    KwSwitch, KwCase, KwDefault,
+    KwSwitch, KwCase, KwDefault, KwList, KwNull,
     // operators and punctuation
     Plus, Minus, Star, Slash, Percent,
     Assign, PlusAssign, MinusAssign, StarAssign, SlashAssign, PercentAssign,
     Equal, NotEqual, Less, Greater, LessEqual, GreaterEqual,
     Arrow, Bang, LParen, RParen, LBrace, RBrace, Comma, Semicolon,
+    LBracket, RBracket, Dot, Question,
     EndOfFile
 };
 

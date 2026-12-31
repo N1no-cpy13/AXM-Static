@@ -35,6 +35,7 @@ public:
     void generate(const Program& program) {
         // declare every task first so calls can point forward
         for (const Task& task : program.tasks) {
+            signatures[task.name] = &task;
             std::vector<llvm::Type*> params;
             for (const Param& p : task.params) params.push_back(typeOf(p.type));
             auto* signature =
@@ -45,18 +46,24 @@ public:
 
         for (const Task& task : program.tasks) {
             startFunction(tasks[task.name]);
+            returnType = task.returnType;
             size_t i = 0;
             for (llvm::Argument& arg : function->args()) {
                 const std::string& name = task.params[i++].name;
                 auto* slot = newSlot(arg.getType(), name);
                 builder.CreateStore(&arg, slot);
-                scopes.back()[name] = slot;
+                scopes.back()[name] = {slot, task.params[i - 1].type};
             }
             for (const auto& s : task.body) statement(*s);
             if (!terminated()) {
                 // the checker guarantees a value-returning task never gets here
-                if (task.returnType == Type::Void) builder.CreateRetVoid();
-                else builder.CreateUnreachable();
+                if (task.returnType == Type::Void) {
+                    freeFrom(0);
+                    builder.CreateRetVoid();
+                }
+                else {
+                    builder.CreateUnreachable();
+                }
             }
         }
 
@@ -65,7 +72,10 @@ public:
         startFunction(llvm::Function::Create(
             mainType, llvm::Function::ExternalLinkage, "main", module));
         for (const auto& s : program.statements) statement(*s);
-        if (!terminated()) builder.CreateRet(builder.getInt32(0));
+        if (!terminated()) {
+            freeFrom(0);
+            builder.CreateRet(builder.getInt32(0));
+        }
 
         std::string problems;
         llvm::raw_string_ostream stream(problems);
@@ -77,13 +87,22 @@ private:
     llvm::IRBuilder<> builder{context};
     llvm::Function* function = nullptr;
     std::unordered_map<std::string, llvm::Function*> tasks;
-    std::vector<std::unordered_map<std::string, llvm::AllocaInst*>> scopes;
-    struct Loop { BasicBlock* next; BasicBlock* end; };
+    std::unordered_map<std::string, const Task*> signatures;
+    struct Variable { llvm::AllocaInst* slot; Type type; };
+    std::vector<std::unordered_map<std::string, Variable>> scopes;
+    Type returnType;
+    // depth: the scopes that BREAK and CONTINUE leave start here
+    struct Loop { BasicBlock* next; BasicBlock* end; size_t depth; };
     std::vector<Loop> loops;
 
     llvm::Type* typeOf(Type type) {
+        // a nullable value is {has a value, value}
+        if (type.nullable)
+            return llvm::StructType::get(context,
+                                         {builder.getInt1Ty(), typeOf(type.notNull())});
+        if (type.list) return builder.getPtrTy();
         if (isInteger(type)) return builder.getIntNTy(bitsOf(type));
-        switch (type) {
+        switch (type.kind) {
             case Type::Float32: return builder.getFloatTy();
             case Type::Float64: return builder.getDoubleTy();
             case Type::Bool: return builder.getInt1Ty();
@@ -91,6 +110,14 @@ private:
             case Type::Str: return builder.getPtrTy();
             default: return builder.getVoidTy();
         }
+    }
+
+    // bytes taken by one list item
+    static int itemSize(Type type) {
+        if (isInteger(type)) return bitsOf(type) / 8;
+        if (type == Type::Float32) return 4;
+        if (type == Type::Bool || type == Type::Char) return 1;
+        return 8;
     }
 
     void startFunction(llvm::Function* f) {
@@ -112,7 +139,7 @@ private:
         return top.CreateAlloca(type, nullptr, name);
     }
 
-    llvm::AllocaInst* find(const std::string& name) {
+    Variable find(const std::string& name) {
         for (auto scope = scopes.rbegin(); scope != scopes.rend(); ++scope) {
             const auto it = scope->find(name);
             if (it != scope->end()) return it->second;
@@ -120,11 +147,59 @@ private:
         throw std::runtime_error("internal compiler error: unknown " + name);
     }
 
-    void callRuntime(const std::string& name, const std::vector<Value*>& args) {
+    Value* runtime(const std::string& name, llvm::Type* result,
+                   const std::vector<Value*>& args) {
         std::vector<llvm::Type*> types;
         for (Value* a : args) types.push_back(a->getType());
-        auto* type = llvm::FunctionType::get(builder.getVoidTy(), types, false);
-        builder.CreateCall(module.getOrInsertFunction(name, type), args);
+        auto* type = llvm::FunctionType::get(result, types, false);
+        return builder.CreateCall(module.getOrInsertFunction(name, type), args);
+    }
+
+    void callRuntime(const std::string& name, const std::vector<Value*>& args) {
+        runtime(name, builder.getVoidTy(), args);
+    }
+
+    // ---------- list ownership and NULL ----------
+    Value* listPointer(Value* value, Type type) {
+        return type.nullable ? builder.CreateExtractValue(value, 1) : value;
+    }
+
+    // frees a list value that nothing will keep (does nothing for other types)
+    void release(Value* value, Type type) {
+        if (type.list) callRuntime("axms_list_free", {listPointer(value, type)});
+    }
+
+    // literals and CUE results are new lists that someone must free
+    static bool temporary(const Expr& e) {
+        return e.type.list &&
+               (e.kind == Expr::Kind::List || e.kind == Expr::Kind::Call);
+    }
+
+    // a value to be stored, passed, or returned as 'target'
+    Value* owned(const Expr& e, Type target) {
+        Value* value = expression(e);
+        if (e.type.list && !temporary(e) && e.kind != Expr::Kind::Null) {
+            Value* copy = runtime("axms_list_copy", builder.getPtrTy(),
+                                  {listPointer(value, e.type)});
+            value = e.type.nullable ? builder.CreateInsertValue(value, copy, 1) : copy;
+        }
+        if (target.nullable && !e.type.nullable) {
+            Value* wrapped = llvm::Constant::getNullValue(typeOf(target));
+            wrapped = builder.CreateInsertValue(wrapped, builder.getInt1(true), 0);
+            value = builder.CreateInsertValue(wrapped, value, 1);
+        }
+        return value;
+    }
+
+    // frees the lists of every scope from 'depth' inwards
+    void freeFrom(size_t depth) {
+        for (size_t i = depth; i < scopes.size(); ++i)
+            for (const auto& entry : scopes[i]) freeVariable(entry.second);
+    }
+
+    void freeVariable(const Variable& v) {
+        if (v.type.list)
+            release(builder.CreateLoad(v.slot->getAllocatedType(), v.slot), v.type);
     }
 
     // stop the program with a message when 'bad' is true
@@ -146,6 +221,7 @@ private:
             if (terminated()) break;  // code after RETURN, BREAK, CONTINUE
             statement(*s);
         }
+        if (!terminated()) freeFrom(scopes.size() - 1);
         scopes.pop_back();
     }
 
@@ -153,33 +229,39 @@ private:
         if (terminated()) return;
         switch (s.kind) {
             case Stmt::Kind::VarDecl: {
-                Value* value = expression(*s.expr);
+                Value* value = owned(*s.expr, s.type);
                 auto* slot = newSlot(typeOf(s.type), s.name);
                 builder.CreateStore(value, slot);
-                scopes.back()[s.name] = slot;
+                scopes.back()[s.name] = {slot, s.type};
                 break;
             }
-            case Stmt::Kind::Assign: {
-                llvm::AllocaInst* slot = find(s.name);
-                Value* value = expression(*s.expr);
-                if (s.op != "=") {
-                    Value* old = builder.CreateLoad(slot->getAllocatedType(), slot);
-                    value = arithmetic(s.op.substr(0, 1), old, value, s.expr->type, s.line);
-                }
-                builder.CreateStore(value, slot);
-                break;
-            }
+            case Stmt::Kind::Assign: assign(s); break;
             case Stmt::Kind::If: ifStatement(s); break;
             case Stmt::Kind::While: whileStatement(s); break;
-            case Stmt::Kind::For: forStatement(s); break;
-            case Stmt::Kind::Return:
-                if (s.expr) builder.CreateRet(expression(*s.expr));
-                else builder.CreateRetVoid();
+            case Stmt::Kind::For:
+                if (s.type.list) forEach(s);
+                else forStatement(s);
                 break;
-            case Stmt::Kind::Break: builder.CreateBr(loops.back().end); break;
-            case Stmt::Kind::Continue: builder.CreateBr(loops.back().next); break;
+            case Stmt::Kind::Return:
+                if (s.expr) {
+                    Value* value = owned(*s.expr, returnType);
+                    freeFrom(0);
+                    builder.CreateRet(value);
+                } else {
+                    freeFrom(0);
+                    builder.CreateRetVoid();
+                }
+                break;
+            case Stmt::Kind::Break:
+                freeFrom(loops.back().depth);
+                builder.CreateBr(loops.back().end);
+                break;
+            case Stmt::Kind::Continue:
+                freeFrom(loops.back().depth);
+                builder.CreateBr(loops.back().next);
+                break;
             case Stmt::Kind::Say: {
-                // evaluate everything first: a called task may print too
+                // evaluate everything first: a called CUE may print too
                 std::vector<Value*> values;
                 for (const auto& part : s.parts) values.push_back(expression(*part));
                 callRuntime("axms_begin", {});
@@ -190,8 +272,53 @@ private:
             }
             case Stmt::Kind::Switch: switchStatement(s); break;
             case Stmt::Kind::Case: break;  // handled by Switch
-            case Stmt::Kind::Expression: expression(*s.expr); break;
+            case Stmt::Kind::Expression: {
+                Value* value = expression(*s.expr);
+                if (temporary(*s.expr)) release(value, s.expr->type);
+                break;
+            }
         }
+    }
+
+    void assign(const Stmt& s) {
+        const Variable variable = find(s.name);
+        const std::string op = s.op.substr(0, 1);
+
+        if (s.index) {  // name[index] = value
+            const Type item = variable.type.element();
+            Value* value = expression(*s.expr);
+            Value* index = expression(*s.index);
+            Value* list = listPointer(
+                builder.CreateLoad(variable.slot->getAllocatedType(), variable.slot),
+                variable.type);
+            // the address is taken last: the expressions above may resize the list
+            Value* address = itemAddress(list, index, s.line);
+            if (s.op != "=")
+                value = arithmetic(op, builder.CreateLoad(typeOf(item), address),
+                                   value, item, s.line);
+            builder.CreateStore(value, address);
+            return;
+        }
+
+        Value* value;
+        if (s.op != "=") {  // numbers only
+            Value* right = expression(*s.expr);
+            Value* old = builder.CreateLoad(variable.slot->getAllocatedType(), variable.slot);
+            // a checked nullable number is still stored as {has a value, value}
+            Value* number = variable.type.nullable ? builder.CreateExtractValue(old, 1) : old;
+            value = arithmetic(op, number, right, variable.type.notNull(), s.line);
+            if (variable.type.nullable)
+                value = builder.CreateInsertValue(old, value, 1);
+        } else {
+            value = owned(*s.expr, variable.type);  // copy first: a = a
+            freeVariable(variable);
+        }
+        builder.CreateStore(value, variable.slot);
+    }
+
+    Value* itemAddress(Value* list, Value* index, int line) {
+        return runtime("axms_list_at", builder.getPtrTy(),
+                       {list, index, builder.getInt32(line)});
     }
 
     void print(Value* value, Type type) {
@@ -264,7 +391,7 @@ private:
         builder.CreateCondBr(expression(*s.expr), body, end);
 
         builder.SetInsertPoint(body);
-        loops.push_back({test, end});
+        loops.push_back({test, end, scopes.size()});
         block(s.body);
         loops.pop_back();
         if (!terminated()) builder.CreateBr(test);
@@ -292,8 +419,8 @@ private:
         builder.SetInsertPoint(body);
         builder.CreateStore(builder.CreateLoad(builder.getInt64Ty(), counter), variable);
         scopes.emplace_back();
-        scopes.back()[s.name] = variable;
-        loops.push_back({step, end});
+        scopes.back()[s.name] = {variable, Type::Int64};
+        loops.push_back({step, end, scopes.size() - 1});
         block(s.body);
         loops.pop_back();
         scopes.pop_back();
@@ -305,6 +432,55 @@ private:
         builder.CreateBr(test);
 
         builder.SetInsertPoint(end);
+    }
+
+    // FOR (x IN list): runs over a copy, so the list may change inside the loop
+    void forEach(const Stmt& s) {
+        const Type listType = s.type;
+        const Type item = listType.element();
+        Value* list = owned(*s.expr, listType);
+        scopes.emplace_back();
+        auto* holder = newSlot(builder.getPtrTy(), "each");
+        builder.CreateStore(list, holder);
+        scopes.back()["$each"] = {holder, listType};  // freed on RETURN too
+
+        auto* counter = newSlot(builder.getInt64Ty(), "counter");
+        auto* variable = newSlot(typeOf(item), s.name);
+        builder.CreateStore(builder.getInt64(0), counter);
+
+        BasicBlock* test = newBlock("for");
+        BasicBlock* body = newBlock("body");
+        BasicBlock* step = newBlock("step");
+        BasicBlock* end = newBlock("endfor");
+        builder.CreateBr(test);
+
+        builder.SetInsertPoint(test);
+        Value* length = runtime("axms_list_length", builder.getInt64Ty(),
+                                {builder.CreateLoad(builder.getPtrTy(), holder)});
+        Value* i = builder.CreateLoad(builder.getInt64Ty(), counter);
+        builder.CreateCondBr(builder.CreateICmpSLT(i, length), body, end);
+
+        builder.SetInsertPoint(body);
+        Value* address = itemAddress(builder.CreateLoad(builder.getPtrTy(), holder),
+                                     builder.CreateLoad(builder.getInt64Ty(), counter),
+                                     s.line);
+        builder.CreateStore(builder.CreateLoad(typeOf(item), address), variable);
+        scopes.emplace_back();
+        scopes.back()[s.name] = {variable, item};
+        loops.push_back({step, end, scopes.size() - 1});
+        block(s.body);
+        loops.pop_back();
+        scopes.pop_back();
+        if (!terminated()) builder.CreateBr(step);
+
+        builder.SetInsertPoint(step);
+        Value* current = builder.CreateLoad(builder.getInt64Ty(), counter);
+        builder.CreateStore(builder.CreateAdd(current, builder.getInt64(1)), counter);
+        builder.CreateBr(test);
+
+        builder.SetInsertPoint(end);
+        freeFrom(scopes.size() - 1);
+        scopes.pop_back();
     }
 
     // ---------- expressions ----------
@@ -320,14 +496,73 @@ private:
             case Expr::Kind::Str: return builder.CreateGlobalStringPtr(e.text);
             case Expr::Kind::Bool: return builder.getInt1(e.text == "TRUE");
             case Expr::Kind::Name: {
-                llvm::AllocaInst* slot = find(e.text);
-                return builder.CreateLoad(slot->getAllocatedType(), slot);
+                const Variable v = find(e.text);
+                Value* value = builder.CreateLoad(v.slot->getAllocatedType(), v.slot);
+                // the checker proved it is not NULL here
+                if (v.type.nullable && !e.type.nullable)
+                    value = builder.CreateExtractValue(value, 1);
+                return value;
             }
+            case Expr::Kind::Null:
+                return llvm::Constant::getNullValue(typeOf(e.type));
+            case Expr::Kind::List: return listLiteral(e);
+            case Expr::Kind::Index: return index(e);
+            case Expr::Kind::Method: return method(e);
             case Expr::Kind::Unary: return unary(e);
             case Expr::Kind::Binary: return binary(e);
             case Expr::Kind::Call: return call(e);
         }
         return nullptr;
+    }
+
+    Value* listLiteral(const Expr& e) {
+        std::vector<Value*> items;
+        for (const auto& item : e.args) items.push_back(expression(*item));
+        Value* list = runtime("axms_list_new", builder.getPtrTy(),
+                              {builder.getInt64(itemSize(e.type.element())),
+                               builder.getInt64(items.size())});
+        for (size_t i = 0; i < items.size(); ++i)
+            builder.CreateStore(items[i], itemAddress(list, builder.getInt64(i), e.line));
+        return list;
+    }
+
+    Value* index(const Expr& e) {
+        const Expr& source = *e.args[0];
+        Value* list = expression(source);
+        Value* position = expression(*e.args[1]);
+        Value* item = builder.CreateLoad(typeOf(e.type),
+                                         itemAddress(list, position, e.line));
+        if (temporary(source)) release(list, source.type);
+        return item;
+    }
+
+    Value* method(const Expr& e) {
+        const Expr& source = *e.args[0];
+        Value* list = expression(source);
+        if (e.text == "LEN") {
+            Value* length = runtime("axms_list_length", builder.getInt64Ty(), {list});
+            if (temporary(source)) release(list, source.type);
+            return length;
+        }
+        if (e.text == "PUSH") {
+            Value* value = expression(*e.args[1]);
+            builder.CreateStore(value,
+                                runtime("axms_list_push", builder.getPtrTy(), {list}));
+            return nullptr;
+        }
+        Value* address = runtime("axms_list_pop", builder.getPtrTy(),
+                                 {list, builder.getInt32(e.line)});
+        return builder.CreateLoad(typeOf(e.type), address);
+    }
+
+    // x == NULL and x != NULL
+    Value* nullTest(const Expr& e) {
+        const bool leftNull = e.args[0]->kind == Expr::Kind::Null;
+        const Expr& other = *e.args[leftNull ? 1 : 0];
+        Value* value = expression(other);
+        Value* has = builder.CreateExtractValue(value, 0);
+        if (temporary(other)) release(value, other.type);
+        return e.text == "!=" ? has : builder.CreateNot(has);
     }
 
     Value* unary(const Expr& e) {
@@ -345,6 +580,8 @@ private:
     Value* binary(const Expr& e) {
         const std::string& op = e.text;
         if (op == "AND" || op == "OR") return logic(e);
+        if (e.args[0]->kind == Expr::Kind::Null || e.args[1]->kind == Expr::Kind::Null)
+            return nullTest(e);
 
         Value* a = expression(*e.args[0]);
         Value* b = expression(*e.args[1]);
@@ -462,16 +699,19 @@ private:
     }
 
     Value* call(const Expr& e) {
-        std::vector<Value*> args;
-        for (const auto& arg : e.args) args.push_back(expression(*arg));
-
         if (e.text == "SLEEP") {
-            callRuntime("axms_sleep", args);
+            callRuntime("axms_sleep", {expression(*e.args[0])});
             return nullptr;
         }
         const Type target = typeFromName(e.text);
         if (target != Type::Void)
-            return convert(args[0], e.args[0]->type, target, e.line);
+            return convert(expression(*e.args[0]), e.args[0]->type, target, e.line);
+
+        // every argument is the callee's own copy
+        const Task& task = *signatures.at(e.text);
+        std::vector<Value*> args;
+        for (size_t i = 0; i < e.args.size(); ++i)
+            args.push_back(owned(*e.args[i], task.params[i].type));
         return builder.CreateCall(tasks.at(e.text), args);
     }
 };

@@ -1,0 +1,12 @@
+// ; () {} carry the structure, so several statements fit on one line
+CUE square(INT n) -> INT { RETURN n * n; }
+INT sum = 0; FOR (i IN 5) { sum += square(i); } SAY("sum of squares = {sum}");
+LIST(INT) a = [3, 1, 4]; a.PUSH(1); a.PUSH(5); SAY("items: {a.LEN()}");
+INT big = 0; FOR (x IN a) { IF (x > big) { big = x; } } SAY("biggest = {big}");
+INT n = 3; WHILE (n > 0) { SAY(n); n -= 1; } SAY("go");
+FOR (i IN 3) { SWITCH (i) { CASE (0) { SAY("zero"); } CASE (1) { SAY("one"); } DEFAULT { SAY("many"); } } }
+INT? maybe = NULL; IF (maybe == NULL) { maybe = 7; } IF (maybe != NULL) { SAY("maybe = {maybe}"); }
+// and one statement can still spread over several lines
+INT total = 1 +
+            2 +
+            3; SAY("total = {total}");

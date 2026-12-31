@@ -22,7 +22,7 @@ public:
     Program program() {
         Program result;
         while (!check(TokenKind::EndOfFile)) {
-            if (check(TokenKind::KwTask))
+            if (check(TokenKind::KwCue))
                 result.tasks.push_back(task());
             else
                 result.statements.push_back(statement());
@@ -70,7 +70,23 @@ private:
         return advance();
     }
 
+    // INT, INT?, LIST(INT), LIST(INT)?
     Type type() {
+        if (match(TokenKind::KwList)) {
+            expect(TokenKind::LParen, "'(' after LIST");
+            Type result = scalarType();
+            if (check(TokenKind::Question)) fail("a LIST cannot hold NULL");
+            expect(TokenKind::RParen, "')'");
+            result.list = true;
+            result.nullable = match(TokenKind::Question);
+            return result;
+        }
+        Type result = scalarType();
+        result.nullable = match(TokenKind::Question);
+        return result;
+    }
+
+    Type scalarType() {
         if (!check(TokenKind::TypeName))
             fail("expected a type (INT, FLOAT, BOOL, STR, ...), found " + found());
         return typeFromName(advance().text);
@@ -78,8 +94,8 @@ private:
 
     Task task() {
         Task result;
-        result.line = advance().line;  // TASK
-        result.name = expect(TokenKind::Identifier, "task name").text;
+        result.line = advance().line;  // CUE
+        result.name = expect(TokenKind::Identifier, "CUE name").text;
         expect(TokenKind::LParen, "'('");
         if (!check(TokenKind::RParen)) {
             do {
@@ -167,8 +183,8 @@ private:
             case TokenKind::KwCase:
             case TokenKind::KwDefault:
                 fail(found() + " is only allowed inside SWITCH");
-            case TokenKind::KwTask:
-                fail("TASK is only allowed at the top level");
+            case TokenKind::KwCue:
+                fail("CUE is only allowed at the top level");
             default:
                 break;
         }
@@ -177,8 +193,9 @@ private:
             next().kind == TokenKind::StringLiteral)
             fail("SAYF was removed, SAY(\"...{x}...\") does the same");
 
-        // INT x = 5, INT! x = 5   (but INT(x) is a conversion)
-        if (isTypeToken(cur().kind) && next().kind != TokenKind::LParen) {
+        // INT x = 5, INT! x = 5, LIST(INT) x = []   (but INT(x) is a conversion)
+        if (check(TokenKind::KwList) ||
+            (isTypeToken(cur().kind) && next().kind != TokenKind::LParen)) {
             auto s = make(Stmt::Kind::VarDecl, line);
             s->type = type();
             s->constant = match(TokenKind::Bang);
@@ -189,11 +206,18 @@ private:
             return s;
         }
 
-        const TokenKind k = next().kind;
-        if (check(TokenKind::Identifier) && k >= TokenKind::Assign &&
-            k <= TokenKind::PercentAssign) {
+        ExprPtr e = expression();
+        if (cur().kind >= TokenKind::Assign && cur().kind <= TokenKind::PercentAssign) {
             auto s = make(Stmt::Kind::Assign, line);
-            s->name = advance().text;
+            if (e->kind == Expr::Kind::Name) {
+                s->name = e->text;
+            } else if (e->kind == Expr::Kind::Index &&
+                       e->args[0]->kind == Expr::Kind::Name) {
+                s->name = e->args[0]->text;
+                s->index = std::move(e->args[1]);
+            } else {
+                fail("only a variable or a list item can be assigned");
+            }
             s->op = advance().text;
             s->expr = expression();
             endStatement();
@@ -201,9 +225,9 @@ private:
         }
 
         auto s = make(Stmt::Kind::Expression, line);
-        s->expr = expression();
-        if (s->expr->kind != Expr::Kind::Call)
+        if (e->kind != Expr::Kind::Call && e->kind != Expr::Kind::Method)
             throw CompileError(line, "this line does nothing");
+        s->expr = std::move(e);
         endStatement();
         return s;
     }
@@ -384,7 +408,42 @@ private:
             const Token& op = advance();
             return unary(op, factor());
         }
-        return primary();
+        return postfix();
+    }
+
+    // list[i] and list.METHOD(...)
+    ExprPtr postfix() {
+        ExprPtr e = primary();
+        while (true) {
+            const int line = cur().line;
+            if (match(TokenKind::LBracket)) {
+                auto item = makeExpr(Expr::Kind::Index, "[]", line);
+                item->args.push_back(std::move(e));
+                item->args.push_back(expression());
+                expect(TokenKind::RBracket, "']'");
+                e = std::move(item);
+            } else if (match(TokenKind::Dot)) {
+                const std::string name =
+                    expect(TokenKind::Identifier, "a method name after '.'").text;
+                auto method = makeExpr(Expr::Kind::Method, name, line);
+                method->args.push_back(std::move(e));
+                expect(TokenKind::LParen, "'('");
+                arguments(*method, TokenKind::RParen, "')'");
+                e = std::move(method);
+            } else {
+                return e;
+            }
+        }
+    }
+
+    // comma separated expressions up to the closing token
+    void arguments(Expr& into, TokenKind close, const std::string& what) {
+        if (!check(close)) {
+            do {
+                into.args.push_back(expression());
+            } while (match(TokenKind::Comma));
+        }
+        expect(close, what);
     }
 
     ExprPtr primary() {
@@ -406,6 +465,15 @@ private:
             case TokenKind::KwFalse:
                 advance();
                 return makeExpr(Expr::Kind::Bool, t.text, t.line);
+            case TokenKind::KwNull:
+                advance();
+                return makeExpr(Expr::Kind::Null, t.text, t.line);
+            case TokenKind::LBracket: {
+                advance();
+                auto list = makeExpr(Expr::Kind::List, "list", t.line);
+                arguments(*list, TokenKind::RBracket, "']'");
+                return list;
+            }
             case TokenKind::LParen: {
                 advance();
                 ExprPtr e = expression();
@@ -427,12 +495,7 @@ private:
 
         advance();  // (
         auto call = makeExpr(Expr::Kind::Call, t.text, t.line);
-        if (!check(TokenKind::RParen)) {
-            do {
-                call->args.push_back(expression());
-            } while (match(TokenKind::Comma));
-        }
-        expect(TokenKind::RParen, "')'");
+        arguments(*call, TokenKind::RParen, "')'");
         return call;
     }
 };

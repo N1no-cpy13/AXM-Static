@@ -1,20 +1,23 @@
 // src/ast.cpp  -  prints the tree, used to check the parser
 #include "ast.hpp"
 
-const char* typeName(Type type) {
-    // same order as Type
+std::string typeName(Type type) {
+    // same order as Type::Kind
     static const char* names[] = {
         "VOID", "INT8", "INT16", "INT32", "INT",
         "UINT8", "UINT16", "UINT32", "UINT64",
         "FLOAT32", "FLOAT", "BOOL", "CHAR", "STR"};
-    return names[static_cast<int>(type)];
+    std::string name = names[type.kind];
+    if (type.list) name = "LIST(" + name + ")";
+    if (type.nullable) name += "?";
+    return name;
 }
 
 Type typeFromName(const std::string& name) {
     if (name == "INT64") return Type::Int64;
     if (name == "FLOAT64") return Type::Float64;
-    for (int i = 1; i <= static_cast<int>(Type::Str); ++i) {
-        const Type type = static_cast<Type>(i);
+    for (int i = 1; i <= Type::Str; ++i) {
+        const Type type = static_cast<Type::Kind>(i);
         if (name == typeName(type)) return type;
     }
     return Type::Void;
@@ -30,6 +33,9 @@ void printExpr(const Expr& e, std::ostream& out) {
         case Expr::Kind::Str:
             out << '"' << e.text << '"';
             return;
+        case Expr::Kind::List:
+        case Expr::Kind::Index:
+        case Expr::Kind::Method:
         case Expr::Kind::Unary:
         case Expr::Kind::Binary:
         case Expr::Kind::Call:
@@ -55,7 +61,13 @@ void printStmt(const Stmt& s, int depth, std::ostream& out) {
             out << "decl " << typeName(s.type) << (s.constant ? "! " : " ") << s.name << ' ';
             break;
         case Stmt::Kind::Assign:
-            out << "assign " << s.name << ' ' << s.op << ' ';
+            out << "assign " << s.name;
+            if (s.index) {
+                out << '[';
+                printExpr(*s.index, out);
+                out << ']';
+            }
+            out << ' ' << s.op << ' ';
             break;
         case Stmt::Kind::If: out << "if "; break;
         case Stmt::Kind::While: out << "while "; break;
@@ -90,7 +102,7 @@ void printBlock(const Block& block, int depth, std::ostream& out) {
 
 void printProgram(const Program& program, std::ostream& out) {
     for (const Task& task : program.tasks) {
-        out << "task " << task.name << '(';
+        out << "cue " << task.name << '(';
         for (size_t i = 0; i < task.params.size(); ++i) {
             if (i > 0) out << ", ";
             out << typeName(task.params[i].type) << ' ' << task.params[i].name;

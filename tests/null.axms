@@ -1,0 +1,24 @@
+// NULL: only types with ? can hold it, and it must be checked first
+CUE find(LIST(INT) items, INT target) -> INT? {
+    FOR (i IN items.LEN()) {
+        IF (items[i] == target) { RETURN i; }
+    }
+    RETURN NULL;
+}
+
+CUE report(INT? position) {
+    IF (position == NULL) { SAY("not found"); RETURN; }
+    SAY("found at {position}");
+}
+
+report(find([5, 6, 7], 6));
+report(find([5, 6, 7], 9));
+
+STR? text = NULL;
+IF (text == NULL) { SAY("empty"); }
+text = "filled";
+IF (text != NULL) { SAY(text); }
+
+LIST(INT)? items = NULL;
+IF (items == NULL) { items = [90, 80]; }
+IF (items != NULL AND items.LEN() > 0) { SAY(items[0]); }

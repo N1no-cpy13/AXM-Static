@@ -9,14 +9,14 @@ const char* tokenName(TokenKind kind) {
     // same order as TokenKind
     static const char* names[] = {
         "IDENT", "INT_LIT", "FLOAT_LIT", "CHAR_LIT", "STR_LIT",
-        "TASK", "RETURN", "IF", "ELIF", "ELSE", "WHILE", "FOR", "IN",
+        "CUE", "RETURN", "IF", "ELIF", "ELSE", "WHILE", "FOR", "IN",
         "BREAK", "CONTINUE", "SAY", "AND", "OR", "NOT",
         "TRUE", "FALSE", "TYPE", "VOID",
-        "SWITCH", "CASE", "DEFAULT",
+        "SWITCH", "CASE", "DEFAULT", "LIST", "NULL",
         "+", "-", "*", "/", "%",
         "=", "+=", "-=", "*=", "/=", "%=",
         "==", "!=", "<", ">", "<=", ">=",
-        "->", "!", "(", ")", "{", "}", ",", ";",
+        "->", "!", "(", ")", "{", "}", ",", ";", "[", "]", ".", "?",
         "end of file"};
     return names[static_cast<int>(kind)];
 }
@@ -24,7 +24,7 @@ const char* tokenName(TokenKind kind) {
 namespace {
 
 const std::unordered_map<std::string, TokenKind> KEYWORDS = {
-    {"TASK", TokenKind::KwTask},     {"RETURN", TokenKind::KwReturn},
+    {"CUE", TokenKind::KwCue},       {"RETURN", TokenKind::KwReturn},
     {"IF", TokenKind::KwIf},         {"ELIF", TokenKind::KwElif},
     {"ELSE", TokenKind::KwElse},     {"WHILE", TokenKind::KwWhile},
     {"FOR", TokenKind::KwFor},
@@ -33,6 +33,7 @@ const std::unordered_map<std::string, TokenKind> KEYWORDS = {
     {"SAY", TokenKind::KwSay},       {"VOID", TokenKind::KwVoid},
     {"SWITCH", TokenKind::KwSwitch}, {"CASE", TokenKind::KwCase},
     {"DEFAULT", TokenKind::KwDefault},
+    {"LIST", TokenKind::KwList},     {"NULL", TokenKind::KwNull},
     {"AND", TokenKind::KwAnd},       {"OR", TokenKind::KwOr},
     {"NOT", TokenKind::KwNot},       {"TRUE", TokenKind::KwTrue},
     {"FALSE", TokenKind::KwFalse},
@@ -59,7 +60,9 @@ const std::pair<const char*, TokenKind> OPERATORS[] = {
     {"(", TokenKind::LParen},         {")", TokenKind::RParen},
     {",", TokenKind::Comma},          {"!", TokenKind::Bang},
     {"{", TokenKind::LBrace},         {"}", TokenKind::RBrace},
-    {";", TokenKind::Semicolon}};
+    {";", TokenKind::Semicolon},
+    {"[", TokenKind::LBracket},       {"]", TokenKind::RBracket},
+    {".", TokenKind::Dot},            {"?", TokenKind::Question}};
 
 bool isDigit(char c) { return c >= '0' && c <= '9'; }
 bool isNameStart(char c) {

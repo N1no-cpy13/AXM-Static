@@ -1,26 +1,22 @@
-// IF, WHILE, FOR, and SWITCH
-INT count = 0;
-WHILE (count < 3) {
-  count += 1;
-  SWITCH (count) {
-    CASE (1) {
-      SAY("one");
-    }
-    CASE (2) {
-      SAY("two");
-    }
-    DEFAULT {
-      SAY("more: {count}");
-    }
-  }
-}
+// IF, WHILE, FOR, BREAK, CONTINUE, SWITCH
+INT value = 2;
+IF (value == 1) { SAY("first"); }
+ELIF (value == 2) { SAY("second"); }
+ELSE { SAY("other"); }
+
+INT count = 3;
+WHILE (count > 0) { SAY(count); count -= 1; }
 
 FOR (i IN 10) {
-  IF (i == 1) {
-    CONTINUE;
-  } ELIF (i == 4) {
-    BREAK;
-  } ELSE {
+    IF (i == 1) { CONTINUE; }
+    IF (i == 4) { BREAK; }
     SAY("i = {i}");
-  }
+}
+
+FOR (i IN 3) {
+    SWITCH (i) {
+        CASE (0) { SAY("zero"); }
+        CASE (1) { SAY("one"); }
+        DEFAULT { SAY("default"); }
+    }
 }

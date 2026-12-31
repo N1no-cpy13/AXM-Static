@@ -1,0 +1,14 @@
+// arithmetic, comparison, logic, and compound assignment
+SAY(7 + 3, 7 - 3, 7 * 3, 7 / 3, 7 % 3, -7 % 3);
+SAY(1 < 2, 2 <= 1, 3 == 3, 3 != 3);
+SAY(TRUE AND FALSE, TRUE OR FALSE, NOT TRUE);
+
+INT value = 10;
+value += 5; SAY(value);
+value -= 3; SAY(value);
+value *= 2; SAY(value);
+value /= 4; SAY(value);
+value %= 4; SAY(value);
+
+INT! LIMIT = 100;
+SAY("limit = {LIMIT}, {{braces}}");

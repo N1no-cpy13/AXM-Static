@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <set>
 #include <unordered_map>
 
 #include "lexer.hpp"
@@ -21,6 +22,27 @@ bool untyped(const Expr& e) {
     return math && untyped(*e.args[0]) && untyped(*e.args[1]);
 }
 
+// code after this block is not reached through it
+bool leaves(const Block& b) {
+    for (const auto& s : b) {
+        if (s->kind == Stmt::Kind::Return || s->kind == Stmt::Kind::Break ||
+            s->kind == Stmt::Kind::Continue)
+            return true;
+        if (s->kind == Stmt::Kind::If && leaves(s->body) && leaves(s->elseBody))
+            return true;
+    }
+    return false;
+}
+
+using Names = std::set<std::string>;
+
+Names both(const Names& a, const Names& b) {
+    Names result;
+    for (const auto& name : a)
+        if (b.count(name)) result.insert(name);
+    return result;
+}
+
 class Checker {
 public:
     void run(Program& program) {
@@ -28,7 +50,7 @@ public:
         for (const Task& t : program.tasks) {
             if (t.name == "SLEEP") fail(t.line, "SLEEP is built in");
             if (!tasks.emplace(t.name, &t).second)
-                fail(t.line, "task '" + t.name + "' is defined twice");
+                fail(t.line, "CUE '" + t.name + "' is defined twice");
         }
         for (const Stmt* s : declarations(program.statements))
             topLevelNames[s->name] = true;
@@ -36,15 +58,17 @@ public:
         for (Task& t : program.tasks) {
             current = &t;
             scopes.assign(1, {});
+            checked.clear();
             for (const Param& p : t.params) declare(t.line, p.name, p.type);
             block(t.body);
             if (t.returnType != Type::Void && !alwaysReturns(t.body))
-                fail(t.line, "task '" + t.name + "' must RETURN " +
+                fail(t.line, "CUE '" + t.name + "' must RETURN " +
                                  typeName(t.returnType) + " on every path");
         }
 
         current = nullptr;
         scopes.assign(1, {});
+        checked.clear();
         for (StmtPtr& s : program.statements) statement(*s);
     }
 
@@ -56,6 +80,8 @@ private:
     std::vector<Scope> scopes;
     const Task* current = nullptr;
     int loops = 0;
+    Names checked;                    // nullable variables known to hold a value
+    std::vector<std::string> killed;  // every time such knowledge was lost
 
     [[noreturn]] static void fail(int line, const std::string& message) {
         throw CompileError(line, message);
@@ -96,12 +122,18 @@ private:
                  bool constant = false) {
         if (find(name)) fail(line, "variable '" + name + "' already exists");
         scopes.back()[name] = {type, constant};
+        checked.erase(name);
+    }
+
+    void popScope() {
+        for (const auto& entry : scopes.back()) checked.erase(entry.first);
+        scopes.pop_back();
     }
 
     Type lookup(int line, const std::string& name) const {
         if (const Variable* variable = find(name)) return variable->type;
         if (current && topLevelNames.count(name))
-            fail(line, "a TASK cannot read top-level variable '" + name +
+            fail(line, "a CUE cannot read top-level variable '" + name +
                            "', pass it as a parameter");
         fail(line, "variable '" + name + "' is not declared");
     }
@@ -109,14 +141,72 @@ private:
     void block(Block& b) {
         scopes.emplace_back();
         for (StmtPtr& s : b) statement(*s);
-        scopes.pop_back();
+        popScope();
+    }
+
+    static std::string mayBeNull(const Expr& e) {
+        const std::string what =
+            e.kind == Expr::Kind::Name ? "'" + e.text + "'" : "this value";
+        const std::string name = e.kind == Expr::Kind::Name ? e.text : "x";
+        return what + " may be NULL, check it first with IF (" + name + " != NULL)";
     }
 
     void expectType(Expr& e, Type wanted, const std::string& what) {
         const Type got = value(e, wanted);
-        if (got != wanted)
-            fail(e.line, what + " must be " + typeName(wanted) + ", got " +
-                             typeName(got));
+        if (got == wanted || (wanted.nullable && got == wanted.notNull())) return;
+        if (got.nullable && got.notNull() == wanted) fail(e.line, mayBeNull(e));
+        fail(e.line, what + " must be " + typeName(wanted) + ", got " +
+                         typeName(got));
+    }
+
+    // a value that must not be NULL
+    Type present(Expr& e, Type hint = Type::Void) {
+        const Type type = value(e, hint);
+        if (type.nullable) fail(e.line, mayBeNull(e));
+        return type;
+    }
+
+    // which variables are known to hold a value when 'e' is TRUE / FALSE
+    void facts(const Expr& e, Names& whenTrue, Names& whenFalse) const {
+        if (e.kind == Expr::Kind::Unary && e.text == "NOT") {
+            facts(*e.args[0], whenFalse, whenTrue);
+        } else if (e.kind == Expr::Kind::Binary && (e.text == "AND" || e.text == "OR")) {
+            Names at, af, bt, bf;
+            facts(*e.args[0], at, af);
+            facts(*e.args[1], bt, bf);
+            if (e.text == "AND") {
+                whenTrue.insert(at.begin(), at.end());
+                whenTrue.insert(bt.begin(), bt.end());
+            } else {
+                whenFalse.insert(af.begin(), af.end());
+                whenFalse.insert(bf.begin(), bf.end());
+            }
+        } else if (e.kind == Expr::Kind::Binary && (e.text == "==" || e.text == "!=")) {
+            const Expr* name = e.args[0].get();
+            const Expr* null = e.args[1].get();
+            if (name->kind == Expr::Kind::Null) std::swap(name, null);
+            if (name->kind != Expr::Kind::Name || null->kind != Expr::Kind::Null) return;
+            (e.text == "!=" ? whenTrue : whenFalse).insert(name->text);
+        }
+    }
+
+    // a loop body runs again with whatever the previous round left behind,
+    // so check until no more knowledge is lost
+    template <class Body>
+    void loop(Body body) {
+        Names entry = checked;
+        while (true) {
+            checked = entry;
+            const size_t before = killed.size();
+            ++loops;
+            body();
+            --loops;
+            Names next = entry;
+            for (size_t i = before; i < killed.size(); ++i) next.erase(killed[i]);
+            if (next == entry) break;
+            entry = next;
+        }
+        checked = entry;
     }
 
     void statement(Stmt& s) {
@@ -126,53 +216,77 @@ private:
                 expectType(*s.expr, s.type, "value of '" + s.name + "'");
                 declare(s.line, s.name, s.type, s.constant);
                 break;
-            case Stmt::Kind::Assign: {
-                const Type type = lookup(s.line, s.name);
-                if (find(s.name)->constant)
-                    fail(s.line, "'" + s.name + "' is constant (declared with !)");
-                expectType(*s.expr, type, "value of '" + s.name + "'");
-                if (s.op != "=" && !isNumber(type))
-                    fail(s.line, s.op + " only works on numbers");
+            case Stmt::Kind::Assign: assign(s); break;
+            case Stmt::Kind::If: {
+                expectType(*s.expr, Type::Bool, "IF condition");
+                Names yes, no;
+                facts(*s.expr, yes, no);
+                const Names before = checked;
+                checked.insert(yes.begin(), yes.end());
+                block(s.body);
+                const Names afterThen = checked;
+                checked = before;
+                checked.insert(no.begin(), no.end());
+                block(s.elseBody);
+                const bool thenLeaves = leaves(s.body);
+                const bool elseLeaves = leaves(s.elseBody);
+                if (thenLeaves && elseLeaves) checked = before;
+                else if (elseLeaves) checked = afterThen;
+                else if (!thenLeaves) checked = both(afterThen, checked);
                 break;
             }
-            case Stmt::Kind::If:
-                expectType(*s.expr, Type::Bool, "IF condition");
-                block(s.body);
-                block(s.elseBody);
-                break;
             case Stmt::Kind::While:
-                expectType(*s.expr, Type::Bool, "WHILE condition");
-                ++loops;
-                block(s.body);
-                --loops;
+                loop([&] {
+                    expectType(*s.expr, Type::Bool, "WHILE condition");
+                    Names yes, no;
+                    facts(*s.expr, yes, no);
+                    checked.insert(yes.begin(), yes.end());
+                    block(s.body);
+                });
                 break;
-            case Stmt::Kind::For:
-                expectType(*s.expr, Type::Int64, "FOR limit");
-                scopes.emplace_back();
-                declare(s.line, s.name, Type::Int64);
-                ++loops;
-                block(s.body);
-                --loops;
-                scopes.pop_back();
+            case Stmt::Kind::For: {
+                // FOR (i IN n) counts, FOR (x IN list) visits the items
+                s.type = present(*s.expr, Type::Int64);
+                if (!s.type.list && s.type != Type::Int64)
+                    fail(s.line, "FOR needs an INT or a LIST, got " + typeName(s.type));
+                const Type item = s.type.list ? s.type.element() : s.type;
+                loop([&] {
+                    scopes.emplace_back();
+                    declare(s.line, s.name, item);
+                    block(s.body);
+                    popScope();
+                });
                 break;
+            }
             case Stmt::Kind::Switch: {
-                const Type subject = value(*s.expr);
+                const Type subject = present(*s.expr);
                 if (!isInteger(subject))
-                    fail(s.line, std::string("SWITCH value must be an integer, got ") +
+                    fail(s.line, "SWITCH value must be an integer, got " +
                                      typeName(subject));
+                const Names before = checked;
+                Names after;
+                bool any = false;
+                const auto branch = [&](Block& body) {
+                    block(body);
+                    if (!leaves(body)) after = any ? both(after, checked) : checked;
+                    any = any || !leaves(body);
+                };
                 for (StmtPtr& c : s.body) {
+                    checked = before;
                     expectType(*c->expr, subject, "CASE value");
-                    block(c->body);
+                    branch(c->body);
                 }
-                block(s.elseBody);
+                checked = before;
+                branch(s.elseBody);
+                checked = any ? after : before;
                 break;
             }
             case Stmt::Kind::Case:
                 break;  // handled by Switch
             case Stmt::Kind::Return:
-                if (!current) fail(s.line, "RETURN is only allowed inside a TASK");
+                if (!current) fail(s.line, "RETURN is only allowed inside a CUE");
                 if (current->returnType == Type::Void) {
-                    if (s.expr) fail(s.line, "this TASK has no '->', so RETURN takes no value");
+                    if (s.expr) fail(s.line, "this CUE has no '->', so RETURN takes no value");
                 } else {
                     if (!s.expr) fail(s.line, "RETURN needs a value");
                     expectType(*s.expr, current->returnType, "RETURN value");
@@ -184,11 +298,44 @@ private:
                     fail(s.line, "BREAK and CONTINUE are only allowed inside a loop");
                 break;
             case Stmt::Kind::Say:
-                for (ExprPtr& part : s.parts) value(*part);
+                for (ExprPtr& part : s.parts)
+                    if (present(*part).list)
+                        fail(part->line, "SAY cannot print a whole LIST yet, use FOR");
                 break;
             case Stmt::Kind::Expression:
                 expression(*s.expr);  // a call, may return nothing
                 break;
+        }
+    }
+
+    void assign(Stmt& s) {
+        Type type = lookup(s.line, s.name);
+        if (find(s.name)->constant)
+            fail(s.line, "'" + s.name + "' is constant (declared with !)");
+        const bool wasNullable = type.nullable;
+        const bool known = checked.count(s.name) > 0;
+
+        if (s.index) {
+            if (!type.list) fail(s.line, "'" + s.name + "' is not a LIST");
+            if (type.nullable && !known)
+                fail(s.line, "'" + s.name + "' may be NULL, check it first with IF (" +
+                                 s.name + " != NULL)");
+            expectType(*s.index, Type::Int64, "list index");
+            type = type.element();
+        } else if (s.op != "=") {
+            if (known) type = type.notNull();
+            if (type.nullable)
+                fail(s.line, "'" + s.name + "' may be NULL, check it first with IF (" +
+                                 s.name + " != NULL)");
+        }
+        if (s.op != "=" && !isNumber(type))
+            fail(s.line, s.op + " only works on numbers");
+        expectType(*s.expr, type, "value of '" + s.name + "'");
+
+        // storing something that may be NULL undoes an earlier check
+        if (!s.index && s.op == "=" && wasNullable && s.expr->type.nullable) {
+            checked.erase(s.name);
+            killed.push_back(s.name);
         }
     }
 
@@ -197,7 +344,7 @@ private:
     Type value(Expr& e, Type hint = Type::Void) {
         const Type type = expression(e, hint);
         if (type == Type::Void)
-            fail(e.line, "task '" + e.text + "' does not return a value");
+            fail(e.line, "'" + e.text + "' does not return a value");
         return type;
     }
 
@@ -208,11 +355,71 @@ private:
             case Expr::Kind::Char: return e.type = Type::Char;
             case Expr::Kind::Str: return e.type = Type::Str;
             case Expr::Kind::Bool: return e.type = Type::Bool;
-            case Expr::Kind::Name: return e.type = lookup(e.line, e.text);
+            case Expr::Kind::Name: {
+                const Type declared = lookup(e.line, e.text);
+                return e.type = checked.count(e.text) ? declared.notNull() : declared;
+            }
+            case Expr::Kind::Null:
+                if (!hint.nullable)
+                    fail(e.line, hint == Type::Void
+                                     ? std::string("NULL is only allowed where a type with ? is expected")
+                                     : typeName(hint) + " cannot be NULL, declare it as " +
+                                           typeName(hint.orNull()));
+                return e.type = hint;
+            case Expr::Kind::List: return e.type = list(e, hint);
+            case Expr::Kind::Index: return e.type = index(e);
+            case Expr::Kind::Method: return e.type = method(e);
             case Expr::Kind::Unary: return e.type = unary(e, hint);
             case Expr::Kind::Binary: return e.type = binary(e, hint);
             case Expr::Kind::Call: return e.type = call(e);
         }
+        return Type::Void;
+    }
+
+    Type list(Expr& e, Type hint) {
+        Type item = hint.list ? hint.element() : Type();
+        if (item == Type::Void) {
+            if (e.args.empty()) fail(e.line, "the type of [] is unknown here");
+            // an item with a known type decides the type of the literals
+            Expr* first = e.args[0].get();
+            for (const auto& arg : e.args)
+                if (!untyped(*arg)) {
+                    first = arg.get();
+                    break;
+                }
+            item = present(*first);
+            if (item.list) fail(e.line, "a LIST inside a LIST is not supported");
+        }
+        for (ExprPtr& arg : e.args) expectType(*arg, item, "list item");
+        return Type(item.kind, true);
+    }
+
+    Type index(Expr& e) {
+        const Type source = present(*e.args[0]);
+        if (!source.list) fail(e.line, "[ ] only works on a LIST, got " + typeName(source));
+        expectType(*e.args[1], Type::Int64, "list index");
+        return source.element();
+    }
+
+    Type method(Expr& e) {
+        Expr& target = *e.args[0];
+        const Type source = present(target);
+        if (!source.list)
+            fail(e.line, "." + e.text + "() only works on a LIST, got " + typeName(source));
+        const size_t wanted = e.text == "PUSH" ? 1 : 0;
+        if (e.text != "LEN" && e.text != "PUSH" && e.text != "POP")
+            fail(e.line, "LIST has no method ." + e.text + "(), use LEN, PUSH, or POP");
+        if (e.args.size() - 1 != wanted)
+            fail(e.line, "." + e.text + "() takes " + std::to_string(wanted) + " value(s)");
+        if (e.text == "LEN") return Type::Int64;
+
+        // PUSH and POP change the list, so it has to be a variable
+        if (target.kind != Expr::Kind::Name)
+            fail(e.line, "." + e.text + "() needs a LIST variable");
+        if (find(target.text)->constant)
+            fail(e.line, "'" + target.text + "' is constant (declared with !)");
+        if (e.text == "POP") return source.element();
+        expectType(*e.args[1], source.element(), "value of PUSH()");
         return Type::Void;
     }
 
@@ -242,14 +449,14 @@ private:
     Type unary(Expr& e, Type hint) {
         Expr& operand = *e.args[0];
         if (e.text == "NOT") {
-            if (value(operand) != Type::Bool) fail(e.line, "NOT needs BOOL");
+            if (present(operand) != Type::Bool) fail(e.line, "NOT needs BOOL");
             return Type::Bool;
         }
         if (operand.kind == Expr::Kind::Int)  // -128 fits in INT8, 128 does not
             return operand.type = integer(operand, hint, true);
-        const Type type = value(operand, hint);
+        const Type type = present(operand, hint);
         if (!isSigned(type) && !isFloating(type))
-            fail(e.line, std::string("'-' does not work on ") + typeName(type));
+            fail(e.line, "'-' does not work on " + typeName(type));
         return type;
     }
 
@@ -260,26 +467,39 @@ private:
                              op == "<=" || op == ">=";
         if (logic || compare) hint = Type::Void;
 
-        // the side with a known type decides the type of the literals
         Expr& a = *e.args[0];
         Expr& b = *e.args[1];
-        Type left, right;
-        if (untyped(a) && !untyped(b)) {
-            right = value(b, hint);
-            left = value(a, right);
-        } else {
-            left = value(a, hint);
-            right = value(b, left);
-        }
+        if (a.kind == Expr::Kind::Null || b.kind == Expr::Kind::Null)
+            return nullTest(e);
 
-        const std::string pair =
-            std::string(typeName(left)) + " and " + typeName(right);
-        if (left != right)
-            fail(e.line, "'" + op + "' cannot mix " + pair + ", convert one side");
+        // AND / OR: the right side only runs when the left side did not decide
+        const Names before = checked;
         if (logic) {
-            if (left != Type::Bool) fail(e.line, op + " needs BOOL");
+            if (present(a) != Type::Bool) fail(e.line, op + " needs BOOL");
+            Names yes, no;
+            facts(a, yes, no);
+            const Names& add = op == "AND" ? yes : no;
+            checked.insert(add.begin(), add.end());
+            const Type right = present(b);
+            checked = before;
+            if (right != Type::Bool) fail(e.line, op + " needs BOOL");
             return Type::Bool;
         }
+
+        // the side with a known type decides the type of the literals
+        Type left, right;
+        if (untyped(a) && !untyped(b)) {
+            right = present(b, hint);
+            left = present(a, right);
+        } else {
+            left = present(a, hint);
+            right = present(b, left);
+        }
+
+        const std::string pair = typeName(left) + " and " + typeName(right);
+        if (left != right)
+            fail(e.line, "'" + op + "' cannot mix " + pair + ", convert one side");
+        if (left.list) fail(e.line, "comparing a LIST is not supported");
         if (op == "==" || op == "!=") {
             if (left == Type::Str) fail(e.line, "comparing STR is not supported yet");
             return Type::Bool;
@@ -288,11 +508,25 @@ private:
         return compare ? Type::Bool : left;
     }
 
+    Type nullTest(Expr& e) {
+        if (e.text != "==" && e.text != "!=")
+            fail(e.line, "NULL only works with == and !=");
+        const bool leftNull = e.args[0]->kind == Expr::Kind::Null;
+        Expr& other = *e.args[leftNull ? 1 : 0];
+        if (other.kind == Expr::Kind::Null) fail(e.line, "comparing NULL with NULL is pointless");
+        if (other.kind == Expr::Kind::Name) other.type = lookup(other.line, other.text);
+        else value(other);
+        if (!other.type.nullable)
+            fail(e.line, typeName(other.type) + " can never be NULL");
+        e.args[leftNull ? 0 : 1]->type = other.type;
+        return Type::Bool;
+    }
+
     Type call(Expr& e) {
         const Type target = typeFromName(e.text);
         if (isNumber(target)) {  // conversion such as INT8(x)
             if (e.args.size() != 1) fail(e.line, e.text + "() takes 1 value");
-            if (!isNumber(value(*e.args[0], target)))
+            if (!isNumber(present(*e.args[0], target)))
                 fail(e.line, e.text + "() needs a number");
             return target;
         }
@@ -306,10 +540,10 @@ private:
         }
 
         const auto it = tasks.find(e.text);
-        if (it == tasks.end()) fail(e.line, "task '" + e.text + "' is not defined");
+        if (it == tasks.end()) fail(e.line, "CUE '" + e.text + "' is not defined");
         const Task& task = *it->second;
         if (e.args.size() != task.params.size())
-            fail(e.line, "task '" + e.text + "' takes " +
+            fail(e.line, "CUE '" + e.text + "' takes " +
                              std::to_string(task.params.size()) + " value(s), got " +
                              std::to_string(e.args.size()));
         for (size_t i = 0; i < e.args.size(); ++i)
