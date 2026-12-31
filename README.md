@@ -84,7 +84,10 @@ FOR (i IN 5) {
 - No automatic conversions
 - Constants with `!`, such as `INT! MAX = 10`
 - `CUE` functions, with `-> VOID` for those that return nothing
-- Lists such as `LIST(INT) a = [1, 2, 3];` with `LEN`, `PUSH`, `POP` and `FOR (x IN a)`; copies are independent
+- Lists such as `LIST(INT) a = [1, 2, 3];`, which can be nested, with `LEN`, `PUSH`, `POP` and `FOR (x IN a)`
+- Dictionaries such as `DICT(STR, INT) d = {"x": 1};` with `HAS`, `REMOVE`, `LEN` and `FOR (key IN d)`
+- Dynamic `STR` with `+`, `LEN`, `s[i]` and `STR(x)`
+- Copies of texts, lists and dictionaries are independent and freed automatically
 - `NULL` only for types marked `?`, checked before use
 - `IF (..)` / `ELIF (..)` / `ELSE`, `WHILE (..)`, `FOR (..)`, `SWITCH (..)`
 - `SAY(...)` with `{value}` inside text, and `SLEEP(seconds)`
@@ -103,6 +106,8 @@ tests/       example programs you can run
 ## Known limitations
 
 - Very deep recursion crashes without a clear message.
-- No classes, dictionaries or imports yet.
-- Lists cannot be nested, hold `NULL`, or be printed with one `SAY`.
+- No classes or imports yet.
+- `STR` values cannot be compared yet.
+- Lists and dictionaries cannot hold `NULL` or be printed with one `SAY`.
+- Dictionaries cannot be stored in lists, and dictionary values cannot be lists or dictionaries.
 - CUEs cannot read top-level variables or constants.
