@@ -8,7 +8,8 @@ std::string typeName(Type type) {
         "UINT8", "UINT16", "UINT32", "UINT64",
         "FLOAT32", "FLOAT", "BOOL", "CHAR", "STR"};
     std::string name = names[type.kind];
-    if (type.list) name = "LIST(" + name + ")";
+    for (int i = 0; i < type.list; ++i) name = "LIST(" + name + ")";
+    if (type.dict) name = std::string("DICT(") + names[type.key] + ", " + name + ")";
     if (type.nullable) name += "?";
     return name;
 }
@@ -34,6 +35,7 @@ void printExpr(const Expr& e, std::ostream& out) {
             out << '"' << e.text << '"';
             return;
         case Expr::Kind::List:
+        case Expr::Kind::Dict:
         case Expr::Kind::Index:
         case Expr::Kind::Method:
         case Expr::Kind::Unary:
@@ -62,12 +64,11 @@ void printStmt(const Stmt& s, int depth, std::ostream& out) {
             break;
         case Stmt::Kind::Assign:
             out << "assign " << s.name;
-            if (s.index) {
-                out << '[';
-                printExpr(*s.index, out);
-                out << ']';
-            }
             out << ' ' << s.op << ' ';
+            if (s.target) {
+                printExpr(*s.target, out);
+                out << ' ';
+            }
             break;
         case Stmt::Kind::If: out << "if "; break;
         case Stmt::Kind::While: out << "while "; break;

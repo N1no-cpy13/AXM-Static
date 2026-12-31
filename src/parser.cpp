@@ -70,14 +70,30 @@ private:
         return advance();
     }
 
-    // INT, INT?, LIST(INT), LIST(INT)?
+    // INT, INT?, LIST(INT), LIST(INT)?, DICT(STR, INT), DICT(STR, INT)?
     Type type() {
+        if (match(TokenKind::KwDict)) {
+            expect(TokenKind::LParen, "'(' after DICT");
+            const Type key = scalarType();
+            if (key == Type::Float32 || key == Type::Float64)
+                fail("a DICT key cannot be a floating point number");
+            expect(TokenKind::Comma, "',' between key and value type");
+            Type result = scalarType();
+            if (check(TokenKind::Question)) fail("a DICT cannot hold NULL");
+            expect(TokenKind::RParen, "')'");
+            result.dict = true;
+            result.key = key.kind;
+            result.nullable = match(TokenKind::Question);
+            return result;
+        }
         if (match(TokenKind::KwList)) {
             expect(TokenKind::LParen, "'(' after LIST");
-            Type result = scalarType();
-            if (check(TokenKind::Question)) fail("a LIST cannot hold NULL");
+            // LIST(LIST(INT)) nests
+            Type result = check(TokenKind::KwList) ? type() : scalarType();
+            if (result.nullable || check(TokenKind::Question))
+                fail("a LIST cannot hold NULL");
             expect(TokenKind::RParen, "')'");
-            result.list = true;
+            result = result.listOf();
             result.nullable = match(TokenKind::Question);
             return result;
         }
@@ -194,7 +210,7 @@ private:
             fail("SAYF was removed, SAY(\"...{x}...\") does the same");
 
         // INT x = 5, INT! x = 5, LIST(INT) x = []   (but INT(x) is a conversion)
-        if (check(TokenKind::KwList) ||
+        if (check(TokenKind::KwList) || check(TokenKind::KwDict) ||
             (isTypeToken(cur().kind) && next().kind != TokenKind::LParen)) {
             auto s = make(Stmt::Kind::VarDecl, line);
             s->type = type();
@@ -211,12 +227,11 @@ private:
             auto s = make(Stmt::Kind::Assign, line);
             if (e->kind == Expr::Kind::Name) {
                 s->name = e->text;
-            } else if (e->kind == Expr::Kind::Index &&
-                       e->args[0]->kind == Expr::Kind::Name) {
-                s->name = e->args[0]->text;
-                s->index = std::move(e->args[1]);
+            } else if (e->kind == Expr::Kind::Index && rootOf(*e).kind == Expr::Kind::Name) {
+                s->name = rootOf(*e).text;
+                s->target = std::move(e);
             } else {
-                fail("only a variable or a list item can be assigned");
+                fail("only a variable or a LIST/DICT item can be assigned");
             }
             s->op = advance().text;
             s->expr = expression();
@@ -230,6 +245,11 @@ private:
         s->expr = std::move(e);
         endStatement();
         return s;
+    }
+
+    // the variable at the start of name[i][j]
+    static const Expr& rootOf(const Expr& e) {
+        return e.kind == Expr::Kind::Index ? rootOf(*e.args[0]) : e;
     }
 
     // IF (x), WHILE (x), SWITCH (x), CASE (x): the parentheses are required
@@ -473,6 +493,19 @@ private:
                 auto list = makeExpr(Expr::Kind::List, "list", t.line);
                 arguments(*list, TokenKind::RBracket, "']'");
                 return list;
+            }
+            case TokenKind::LBrace: {
+                advance();
+                auto dict = makeExpr(Expr::Kind::Dict, "dict", t.line);
+                if (!check(TokenKind::RBrace)) {
+                    do {
+                        dict->args.push_back(expression());
+                        expect(TokenKind::Colon, "':' between key and value");
+                        dict->args.push_back(expression());
+                    } while (match(TokenKind::Comma));
+                }
+                expect(TokenKind::RBrace, "'}'");
+                return dict;
             }
             case TokenKind::LParen: {
                 advance();

@@ -100,7 +100,7 @@ private:
         if (type.nullable)
             return llvm::StructType::get(context,
                                          {builder.getInt1Ty(), typeOf(type.notNull())});
-        if (type.list) return builder.getPtrTy();
+        if (type.list || type.dict) return builder.getPtrTy();
         if (isInteger(type)) return builder.getIntNTy(bitsOf(type));
         switch (type.kind) {
             case Type::Float32: return builder.getFloatTy();
@@ -159,28 +159,39 @@ private:
         runtime(name, builder.getVoidTy(), args);
     }
 
-    // ---------- list ownership and NULL ----------
-    Value* listPointer(Value* value, Type type) {
+    // ---------- ownership and NULL ----------
+    // STR, LIST, and DICT live on the heap: every variable owns its own copy
+    static std::string heapName(Type type) {
+        return type.list ? "axms_list" : type.dict ? "axms_dict" : "axms_str";
+    }
+
+    Value* pointerOf(Value* value, Type type) {
         return type.nullable ? builder.CreateExtractValue(value, 1) : value;
     }
 
-    // frees a list value that nothing will keep (does nothing for other types)
+    // frees a value that nothing will keep (does nothing for other types)
     void release(Value* value, Type type) {
-        if (type.list) callRuntime("axms_list_free", {listPointer(value, type)});
+        if (type.managed())
+            callRuntime(heapName(type) + "_free", {pointerOf(value, type)});
     }
 
-    // literals and CUE results are new lists that someone must free
+    // a new heap value that someone must free: anything but a variable or literal text
     static bool temporary(const Expr& e) {
-        return e.type.list &&
-               (e.kind == Expr::Kind::List || e.kind == Expr::Kind::Call);
+        return e.type.managed() && e.kind != Expr::Kind::Name &&
+               e.kind != Expr::Kind::Str && e.kind != Expr::Kind::Null;
+    }
+
+    // for values that were only looked at
+    void discard(const Expr& e, Value* value) {
+        if (temporary(e)) release(value, e.type);
     }
 
     // a value to be stored, passed, or returned as 'target'
     Value* owned(const Expr& e, Type target) {
         Value* value = expression(e);
-        if (e.type.list && !temporary(e) && e.kind != Expr::Kind::Null) {
-            Value* copy = runtime("axms_list_copy", builder.getPtrTy(),
-                                  {listPointer(value, e.type)});
+        if (e.type.managed() && !temporary(e) && e.kind != Expr::Kind::Null) {
+            Value* copy = runtime(heapName(e.type) + "_copy", builder.getPtrTy(),
+                                  {pointerOf(value, e.type)});
             value = e.type.nullable ? builder.CreateInsertValue(value, copy, 1) : copy;
         }
         if (target.nullable && !e.type.nullable) {
@@ -191,14 +202,14 @@ private:
         return value;
     }
 
-    // frees the lists of every scope from 'depth' inwards
+    // frees what every scope from 'depth' inwards owns
     void freeFrom(size_t depth) {
         for (size_t i = depth; i < scopes.size(); ++i)
             for (const auto& entry : scopes[i]) freeVariable(entry.second);
     }
 
     void freeVariable(const Variable& v) {
-        if (v.type.list)
+        if (v.type.managed())
             release(builder.CreateLoad(v.slot->getAllocatedType(), v.slot), v.type);
     }
 
@@ -239,7 +250,7 @@ private:
             case Stmt::Kind::If: ifStatement(s); break;
             case Stmt::Kind::While: whileStatement(s); break;
             case Stmt::Kind::For:
-                if (s.type.list) forEach(s);
+                if (s.type.list || s.type.dict) forEach(s);
                 else forStatement(s);
                 break;
             case Stmt::Kind::Return:
@@ -268,45 +279,74 @@ private:
                 for (size_t i = 0; i < values.size(); ++i)
                     print(values[i], s.parts[i]->type);
                 callRuntime("axms_end", {});
+                for (size_t i = 0; i < values.size(); ++i) discard(*s.parts[i], values[i]);
                 break;
             }
             case Stmt::Kind::Switch: switchStatement(s); break;
             case Stmt::Kind::Case: break;  // handled by Switch
             case Stmt::Kind::Expression: {
                 Value* value = expression(*s.expr);
-                if (temporary(*s.expr)) release(value, s.expr->type);
+                discard(*s.expr, value);
                 break;
             }
         }
+    }
+
+    // the operator of +=, -=, ... on the old value and the new one
+    Value* combine(const std::string& op, Value* old, const Expr& right, Value* value,
+                   Type type, int line) {
+        if (type != Type::Str) return arithmetic(op, old, value, type, line);
+        Value* joined = concat(old, value);
+        discard(right, value);
+        return joined;
+    }
+
+    Value* concat(Value* a, Value* b) {
+        return runtime("axms_str_concat", builder.getPtrTy(), {a, b});
     }
 
     void assign(const Stmt& s) {
         const Variable variable = find(s.name);
         const std::string op = s.op.substr(0, 1);
 
-        if (s.index) {  // name[index] = value
-            const Type item = variable.type.element();
-            Value* value = expression(*s.expr);
-            Value* index = expression(*s.index);
-            Value* list = listPointer(
-                builder.CreateLoad(variable.slot->getAllocatedType(), variable.slot),
-                variable.type);
-            // the address is taken last: the expressions above may resize the list
-            Value* address = itemAddress(list, index, s.line);
-            if (s.op != "=")
-                value = arithmetic(op, builder.CreateLoad(typeOf(item), address),
-                                   value, item, s.line);
+        if (s.target) {  // name[i] = value, name[i][j] = value
+            const Expr& source = *s.target->args[0];
+            const Expr& subscript = *s.target->args[1];
+            const Type item = s.target->type;
+            Value* value = s.op == "=" ? owned(*s.expr, item) : expression(*s.expr);
+            Path path = prepare(source);
+            Value* key = expression(subscript);
+            // the address is taken last: the expressions above may resize it
+            Value* holder = walk(path);
+            Value* address;
+            if (!source.type.dict)
+                address = itemAddress(holder, key, s.line);
+            else if (s.op == "=")  // adds the key when it is new
+                address = runtime("axms_dict_slot", builder.getPtrTy(),
+                                  {holder, keyBits(key, subscript.type)});
+            else
+                address = dictFind(holder, key, subscript.type, s.line);
+            if (source.type.dict) discard(subscript, key);
+
+            if (s.op != "=") {
+                Value* old = builder.CreateLoad(typeOf(item), address);
+                value = combine(op, old, *s.expr, value, item, s.line);
+                release(old, item);
+            } else if (item.managed()) {
+                release(builder.CreateLoad(typeOf(item), address), item);
+            }
             builder.CreateStore(value, address);
             return;
         }
 
         Value* value;
-        if (s.op != "=") {  // numbers only
+        if (s.op != "=") {  // numbers and STR
             Value* right = expression(*s.expr);
             Value* old = builder.CreateLoad(variable.slot->getAllocatedType(), variable.slot);
-            // a checked nullable number is still stored as {has a value, value}
-            Value* number = variable.type.nullable ? builder.CreateExtractValue(old, 1) : old;
-            value = arithmetic(op, number, right, variable.type.notNull(), s.line);
+            // a checked nullable value is still stored as {has a value, value}
+            Value* current = pointerOf(old, variable.type);
+            value = combine(op, current, *s.expr, right, variable.type.notNull(), s.line);
+            release(current, variable.type.notNull());
             if (variable.type.nullable)
                 value = builder.CreateInsertValue(old, value, 1);
         } else {
@@ -314,6 +354,17 @@ private:
             freeVariable(variable);
         }
         builder.CreateStore(value, variable.slot);
+    }
+
+    // ---------- DICT keys travel as 64 bits ----------
+    Value* keyBits(Value* key, Type type) {
+        if (type == Type::Str) return builder.CreatePtrToInt(key, builder.getInt64Ty());
+        return builder.CreateZExt(key, builder.getInt64Ty());
+    }
+
+    Value* dictFind(Value* dict, Value* key, Type keyType, int line) {
+        return runtime("axms_dict_at", builder.getPtrTy(),
+                       {dict, keyBits(key, keyType), builder.getInt32(line)});
     }
 
     Value* itemAddress(Value* list, Value* index, int line) {
@@ -434,11 +485,22 @@ private:
         builder.SetInsertPoint(end);
     }
 
-    // FOR (x IN list): runs over a copy, so the list may change inside the loop
+    // FOR (x IN list) and FOR (key IN dict) run over a copy,
+    // so the collection may change inside the loop
     void forEach(const Stmt& s) {
-        const Type listType = s.type;
-        const Type item = listType.element();
-        Value* list = owned(*s.expr, listType);
+        Type item = s.type.element();
+        Type listType = s.type;
+        Value* list;
+        if (s.type.dict) {  // a list of the keys
+            item = s.type.keyType();
+            listType = Type(item.kind, true);
+            Value* dict = expression(*s.expr);
+            list = runtime("axms_dict_keys", builder.getPtrTy(),
+                           {dict, builder.getInt64(itemSize(item))});
+            discard(*s.expr, dict);
+        } else {
+            list = owned(*s.expr, listType);
+        }
         scopes.emplace_back();
         auto* holder = newSlot(builder.getPtrTy(), "each");
         builder.CreateStore(list, holder);
@@ -464,12 +526,16 @@ private:
         Value* address = itemAddress(builder.CreateLoad(builder.getPtrTy(), holder),
                                      builder.CreateLoad(builder.getInt64Ty(), counter),
                                      s.line);
-        builder.CreateStore(builder.CreateLoad(typeOf(item), address), variable);
+        Value* current_item = builder.CreateLoad(typeOf(item), address);
+        if (item.managed())  // the loop variable owns a copy, like any variable
+            current_item = runtime(heapName(item) + "_copy", builder.getPtrTy(), {current_item});
+        builder.CreateStore(current_item, variable);
         scopes.emplace_back();
         scopes.back()[s.name] = {variable, item};
         loops.push_back({step, end, scopes.size() - 1});
         block(s.body);
         loops.pop_back();
+        if (!terminated()) freeFrom(scopes.size() - 1);
         scopes.pop_back();
         if (!terminated()) builder.CreateBr(step);
 
@@ -506,6 +572,7 @@ private:
             case Expr::Kind::Null:
                 return llvm::Constant::getNullValue(typeOf(e.type));
             case Expr::Kind::List: return listLiteral(e);
+            case Expr::Kind::Dict: return dictLiteral(e);
             case Expr::Kind::Index: return index(e);
             case Expr::Kind::Method: return method(e);
             case Expr::Kind::Unary: return unary(e);
@@ -516,43 +583,136 @@ private:
     }
 
     Value* listLiteral(const Expr& e) {
+        const Type item = e.type.element();
         std::vector<Value*> items;
-        for (const auto& item : e.args) items.push_back(expression(*item));
+        for (const auto& arg : e.args) items.push_back(owned(*arg, item));
         Value* list = runtime("axms_list_new", builder.getPtrTy(),
-                              {builder.getInt64(itemSize(e.type.element())),
-                               builder.getInt64(items.size())});
+                              {builder.getInt64(itemSize(item)),
+                               builder.getInt64(items.size()),
+                               builder.getInt32(item.list ? 2 : item == Type::Str)});
         for (size_t i = 0; i < items.size(); ++i)
             builder.CreateStore(items[i], itemAddress(list, builder.getInt64(i), e.line));
         return list;
     }
 
+    Value* dictLiteral(const Expr& e) {
+        const Type keyType = e.type.keyType();
+        const Type item = e.type.element();
+        Value* dict = runtime("axms_dict_new", builder.getPtrTy(),
+                              {builder.getInt32(keyType == Type::Str),
+                               builder.getInt32(item == Type::Str)});
+        for (size_t i = 0; i < e.args.size(); i += 2) {
+            Value* key = expression(*e.args[i]);
+            Value* value = owned(*e.args[i + 1], item);
+            Value* address = runtime("axms_dict_slot", builder.getPtrTy(),
+                                     {dict, keyBits(key, keyType)});
+            discard(*e.args[i], key);
+            // a repeated key keeps the last value
+            if (item.managed()) release(builder.CreateLoad(typeOf(item), address), item);
+            builder.CreateStore(value, address);
+        }
+        return dict;
+    }
+
+    // 'root[i][j]' looked at in place, without copying the inner lists.
+    // prepare() runs every user expression; walk() then only follows pointers,
+    // so nothing can free a list in between.
+    struct Path {
+        const Expr* root;
+        Value* value;
+        std::vector<const Expr*> steps;  // Index expressions, outermost list first
+        std::vector<Value*> positions;
+    };
+
+    Path prepare(const Expr& e) {
+        Path path;
+        const Expr* node = &e;
+        while (node->kind == Expr::Kind::Index && node->args[0]->type.list) {
+            path.steps.insert(path.steps.begin(), node);
+            node = node->args[0].get();
+        }
+        path.root = node;
+        path.value = expression(*node);
+        for (const Expr* step : path.steps)
+            path.positions.push_back(expression(*step->args[1]));
+        return path;
+    }
+
+    Value* walk(const Path& path) {
+        Value* value = path.value;
+        for (size_t i = 0; i < path.steps.size(); ++i)
+            value = builder.CreateLoad(
+                typeOf(path.steps[i]->type),
+                itemAddress(value, path.positions[i], path.steps[i]->line));
+        return value;
+    }
+
     Value* index(const Expr& e) {
         const Expr& source = *e.args[0];
-        Value* list = expression(source);
+        Value* result;
+        if (source.type.list) {
+            Path path = prepare(e);
+            result = walk(path);
+            if (e.type.managed())  // a copy: the item may be removed or replaced
+                result = runtime(heapName(e.type) + "_copy", builder.getPtrTy(), {result});
+            discard(*path.root, path.value);
+            return result;
+        }
+
+        Path path = prepare(source);  // a STR or a DICT
         Value* position = expression(*e.args[1]);
-        Value* item = builder.CreateLoad(typeOf(e.type),
-                                         itemAddress(list, position, e.line));
-        if (temporary(source)) release(list, source.type);
-        return item;
+        Value* holder = walk(path);
+        if (source.type == Type::Str) {
+            result = runtime("axms_str_at", builder.getInt8Ty(),
+                             {holder, position, builder.getInt32(e.line)});
+        } else {
+            result = builder.CreateLoad(typeOf(e.type),
+                                        dictFind(holder, position, e.args[1]->type, e.line));
+            if (e.type.managed())
+                result = runtime("axms_str_copy", builder.getPtrTy(), {result});
+        }
+        discard(*e.args[1], position);
+        discard(*path.root, path.value);
+        return result;
     }
 
     Value* method(const Expr& e) {
         const Expr& source = *e.args[0];
-        Value* list = expression(source);
+        Path path = prepare(source);
         if (e.text == "LEN") {
-            Value* length = runtime("axms_list_length", builder.getInt64Ty(), {list});
-            if (temporary(source)) release(list, source.type);
+            Value* length = runtime(heapName(source.type) + "_length",
+                                    builder.getInt64Ty(), {walk(path)});
+            discard(*path.root, path.value);
             return length;
         }
         if (e.text == "PUSH") {
-            Value* value = expression(*e.args[1]);
+            Value* value = owned(*e.args[1], source.type.element());
+            Value* list = walk(path);
             builder.CreateStore(value,
                                 runtime("axms_list_push", builder.getPtrTy(), {list}));
             return nullptr;
         }
-        Value* address = runtime("axms_list_pop", builder.getPtrTy(),
-                                 {list, builder.getInt32(e.line)});
-        return builder.CreateLoad(typeOf(e.type), address);
+        if (e.text == "POP") {  // the item now belongs to whoever receives it
+            Value* address = runtime("axms_list_pop", builder.getPtrTy(),
+                                     {walk(path), builder.getInt32(e.line)});
+            return builder.CreateLoad(typeOf(e.type), address);
+        }
+
+        const Expr& key = *e.args[1];  // HAS or REMOVE
+        Value* value = expression(key);
+        Value* holder = walk(path);
+        Value* result = nullptr;
+        if (e.text == "HAS") {
+            Value* found = runtime("axms_dict_has", builder.getInt32Ty(),
+                                   {holder, keyBits(value, key.type)});
+            result = builder.CreateICmpNE(found, builder.getInt32(0));
+        } else {
+            callRuntime("axms_dict_remove",
+                        {holder, keyBits(value, key.type), builder.getInt32(e.line)});
+        }
+        discard(key, value);
+        discard(*path.root, path.value);
+        return result;
     }
 
     // x == NULL and x != NULL
@@ -561,7 +721,7 @@ private:
         const Expr& other = *e.args[leftNull ? 1 : 0];
         Value* value = expression(other);
         Value* has = builder.CreateExtractValue(value, 0);
-        if (temporary(other)) release(value, other.type);
+        discard(other, value);
         return e.text == "!=" ? has : builder.CreateNot(has);
     }
 
@@ -585,6 +745,12 @@ private:
 
         Value* a = expression(*e.args[0]);
         Value* b = expression(*e.args[1]);
+        if (e.type == Type::Str) {  // text + text
+            Value* joined = concat(a, b);
+            discard(*e.args[0], a);
+            discard(*e.args[1], b);
+            return joined;
+        }
         using P = llvm::CmpInst::Predicate;
         const Type type = e.args[0]->type;
         const bool real = isFloating(type);
@@ -698,12 +864,33 @@ private:
         return builder.CreateTrunc(number, target);
     }
 
+    // STR(x), written the same way SAY prints it
+    Value* toText(Value* value, Type from) {
+        std::string name = "axms_str_from_";
+        if (isSigned(from)) {
+            name += "int";
+            value = builder.CreateSExt(value, builder.getInt64Ty());
+        } else if (isUnsigned(from)) {
+            name += "uint";
+            value = builder.CreateZExt(value, builder.getInt64Ty());
+        } else if (isFloating(from)) {
+            name += from == Type::Float32 ? "float32" : "float";
+            value = builder.CreateFPCast(value, builder.getDoubleTy());
+        } else {
+            name += from == Type::Bool ? "bool" : "char";
+            value = builder.CreateZExt(value, builder.getInt32Ty());
+        }
+        return runtime(name, builder.getPtrTy(), {value});
+    }
+
     Value* call(const Expr& e) {
         if (e.text == "SLEEP") {
             callRuntime("axms_sleep", {expression(*e.args[0])});
             return nullptr;
         }
         const Type target = typeFromName(e.text);
+        if (target == Type::Str)
+            return toText(expression(*e.args[0]), e.args[0]->type);
         if (target != Type::Void)
             return convert(expression(*e.args[0]), e.args[0]->type, target, e.line);
 

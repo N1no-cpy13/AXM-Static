@@ -1,0 +1,17 @@
+// DICT: literal, read, write, HAS, REMOVE, LEN, FOR, copy
+DICT(STR, INT) stock = {"apple": 3, "banana": 5};
+stock["cherry"] = 7;
+stock["apple"] += 1;
+SAY(stock.LEN(), stock["apple"], stock.HAS("banana"), stock.HAS("grape"));
+
+DICT(STR, INT) copy = stock;
+copy.REMOVE("banana");
+SAY(stock.LEN(), copy.LEN());
+
+FOR (key IN stock) { SAY("{key} = {stock[key]}"); }
+
+DICT(INT, STR) names = {};
+names[1] = "one";
+names[2] = "two";
+names[1] += "!";
+SAY(names[1], names[2]);

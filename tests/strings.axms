@@ -1,0 +1,17 @@
+// STR: concatenation, LEN, index, STR(x)
+CUE greet(STR name) -> STR { RETURN "hello, " + name; }
+
+STR text = "abc";
+STR joined = text + "def";
+joined += "!";
+SAY(joined, joined.LEN(), joined[0]);
+SAY(greet("world"));
+
+INT count = 3;
+STR label = "items: " + STR(count);
+SAY(label);
+SAY(STR(2.5) + " " + STR(TRUE) + " " + STR('x'));
+
+STR row = "";
+FOR (i IN 5) { row += STR(i); }
+SAY("row = {row}");

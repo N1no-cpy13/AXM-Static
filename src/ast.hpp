@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-// A type is a base kind, optionally in a LIST, optionally nullable (written with ?).
+// A type is a base kind, optionally in a LIST or DICT, optionally nullable (?).
 // Void: a CUE without "->"
 // INT is Int64 and FLOAT is Float64
 struct Type {
@@ -16,21 +16,28 @@ struct Type {
         Float32, Float64,
         Bool, Char, Str
     };
-    Kind kind;
-    bool list;      // LIST(kind)
+    Kind kind;      // the item or value type for LIST and DICT
+    int list;       // how many LIST( ) wrap kind, 0 for none
     bool nullable;  // may also hold NULL
+    bool dict = false;  // DICT(key, kind)
+    Kind key = Void;
 
-    Type(Kind kind_ = Void, bool list_ = false, bool nullable_ = false)
+    Type(Kind kind_ = Void, int list_ = 0, bool nullable_ = false)
         : kind(kind_), list(list_), nullable(nullable_) {}
 
-    Type element() const { return Type(kind); }
-    Type orNull() const { return Type(kind, list, true); }
-    Type notNull() const { return Type(kind, list, false); }
-    bool plain() const { return !list && !nullable; }
+    Type element() const { return Type(kind, list > 1 ? list - 1 : 0); }
+    Type listOf() const { Type t = *this; ++t.list; t.nullable = false; return t; }
+    Type keyType() const { return Type(key); }
+    Type orNull() const { Type t = *this; t.nullable = true; return t; }
+    Type notNull() const { Type t = *this; t.nullable = false; return t; }
+    bool plain() const { return !list && !dict && !nullable; }
+    // lives on the heap, so it has to be copied and freed
+    bool managed() const { return list || dict || kind == Str; }
 };
 
 inline bool operator==(Type a, Type b) {
-    return a.kind == b.kind && a.list == b.list && a.nullable == b.nullable;
+    return a.kind == b.kind && a.list == b.list && a.nullable == b.nullable &&
+           a.dict == b.dict && a.key == b.key;
 }
 inline bool operator!=(Type a, Type b) { return !(a == b); }
 
@@ -57,6 +64,7 @@ struct Expr {
     enum class Kind {
         Int, Float, Char, Str, Bool, Null, Name, Unary, Binary, Call,
         List,    // [a, b, c]
+        Dict,    // {k1: v1, k2: v2}  args: k1, v1, k2, v2
         Index,   // args[0][args[1]]
         Method   // args[0].text(args[1...])
     };
@@ -83,7 +91,7 @@ struct Stmt {
     std::string name;            // VarDecl, Assign, For
     std::string op;              // Assign: =, +=, ...
     ExprPtr expr;                // value, condition, limit, or subject (null: bare RETURN)
-    ExprPtr index;               // Assign: set for name[index] = ...
+    ExprPtr target;              // Assign: set for name[i] = ..., name[i][j] = ...
     std::vector<ExprPtr> parts;  // Say: everything to print, in order
     Block body;                  // Switch: the Case statements
     Block elseBody;              // If: ELSE or nested If for ELIF, Switch: DEFAULT

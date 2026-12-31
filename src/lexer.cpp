@@ -12,11 +12,11 @@ const char* tokenName(TokenKind kind) {
         "CUE", "RETURN", "IF", "ELIF", "ELSE", "WHILE", "FOR", "IN",
         "BREAK", "CONTINUE", "SAY", "AND", "OR", "NOT",
         "TRUE", "FALSE", "TYPE", "VOID",
-        "SWITCH", "CASE", "DEFAULT", "LIST", "NULL",
+        "SWITCH", "CASE", "DEFAULT", "LIST", "NULL", "DICT",
         "+", "-", "*", "/", "%",
         "=", "+=", "-=", "*=", "/=", "%=",
         "==", "!=", "<", ">", "<=", ">=",
-        "->", "!", "(", ")", "{", "}", ",", ";", "[", "]", ".", "?",
+        "->", "!", "(", ")", "{", "}", ",", ";", "[", "]", ".", "?", ":",
         "end of file"};
     return names[static_cast<int>(kind)];
 }
@@ -34,6 +34,7 @@ const std::unordered_map<std::string, TokenKind> KEYWORDS = {
     {"SWITCH", TokenKind::KwSwitch}, {"CASE", TokenKind::KwCase},
     {"DEFAULT", TokenKind::KwDefault},
     {"LIST", TokenKind::KwList},     {"NULL", TokenKind::KwNull},
+    {"DICT", TokenKind::KwDict},
     {"AND", TokenKind::KwAnd},       {"OR", TokenKind::KwOr},
     {"NOT", TokenKind::KwNot},       {"TRUE", TokenKind::KwTrue},
     {"FALSE", TokenKind::KwFalse},
@@ -62,7 +63,8 @@ const std::pair<const char*, TokenKind> OPERATORS[] = {
     {"{", TokenKind::LBrace},         {"}", TokenKind::RBrace},
     {";", TokenKind::Semicolon},
     {"[", TokenKind::LBracket},       {"]", TokenKind::RBracket},
-    {".", TokenKind::Dot},            {"?", TokenKind::Question}};
+    {".", TokenKind::Dot},            {"?", TokenKind::Question},
+    {":", TokenKind::Colon}};
 
 bool isDigit(char c) { return c >= '0' && c <= '9'; }
 bool isNameStart(char c) {

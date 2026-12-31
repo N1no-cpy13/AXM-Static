@@ -1,0 +1,23 @@
+// LIST inside LIST: literal, read, write, PUSH, POP, FOR, copy
+LIST(LIST(INT)) grid = [[1, 2], [3], []];
+grid[0][1] = 20;
+grid[1][0] += 7;
+grid[2].PUSH(5);
+grid.PUSH([6, 7]);
+SAY(grid.LEN(), grid[0].LEN(), grid[0][1], grid[1][0], grid[2][0], grid[3][1]);
+
+LIST(LIST(INT)) copy = grid;
+copy[0][0] = 99;
+SAY(grid[0][0], copy[0][0]);
+
+INT total = 0;
+FOR (row IN grid) { FOR (value IN row) { total += value; } }
+SAY("total = {total}");
+
+LIST(INT) last = grid.POP();
+SAY(last[0], grid.LEN(), grid[0].POP(), grid[0].LEN());
+
+LIST(LIST(LIST(STR))) cube = [[["a"]]];
+cube[0][0].PUSH("b");
+cube[0][0][0] += "!";
+SAY(cube[0][0][0], cube[0][0][1], cube[0][0].LEN(), cube[0][0][0][0]);
