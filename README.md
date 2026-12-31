@@ -2,7 +2,7 @@
 
 A statically typed, compiled variant of the AXM scripting language from Axiom-2D. The compiler is written in C++ and produces native executables through LLVM.
 
-> **Status:** experimental (v0). The language may change.
+> **Status:** experimental (v1). The language may change.
 
 > [!WARNING]
 > **Linux only for now.** AXM Static has only been tested on Linux.
@@ -53,7 +53,7 @@ Compiled programs are linked against a small runtime inside the `build/` folder,
 `hello.axms`:
 
 ```
-TASK factorial(INT n) -> INT {
+CUE factorial(INT n) -> INT {
     IF (n <= 1) {
         RETURN 1;
     }
@@ -83,11 +83,13 @@ FOR (i IN 5) {
 - Static types, always written explicitly: `INT8`-`INT64`, `UINT8`-`UINT64`, `FLOAT32`, `FLOAT64`, `BOOL`, `CHAR`, `STR` (`INT` and `FLOAT` are 64-bit)
 - No automatic conversions
 - Constants with `!`, such as `INT! MAX = 10`
-- `TASK` functions, with `-> VOID` for those that return nothing
+- `CUE` functions, with `-> VOID` for those that return nothing
+- Lists such as `LIST(INT) a = [1, 2, 3];` with `LEN`, `PUSH`, `POP` and `FOR (x IN a)`; copies are independent
+- `NULL` only for types marked `?`, checked before use
 - `IF (..)` / `ELIF (..)` / `ELSE`, `WHILE (..)`, `FOR (..)`, `SWITCH (..)`
 - `SAY(...)` with `{value}` inside text, and `SLEEP(seconds)`
 
-The full rules are in [docs/v0.md](docs/v0.md).
+The full rules are in [docs/v1.md](docs/v1.md).
 
 ## Project layout
 
@@ -101,5 +103,6 @@ tests/       example programs you can run
 ## Known limitations
 
 - Very deep recursion crashes without a clear message.
-- No lists, classes, imports or garbage collector yet.
-- Tasks cannot read top-level variables or constants.
+- No classes, dictionaries or imports yet.
+- Lists cannot be nested, hold `NULL`, or be printed with one `SAY`.
+- CUEs cannot read top-level variables or constants.
