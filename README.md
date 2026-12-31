@@ -84,13 +84,18 @@ FOR (i IN 5) {
 - No automatic conversions
 - Constants with `!`, such as `INT! MAX = 10`
 - `CUE` functions, with `-> VOID` for those that return nothing
-- Lists such as `LIST(INT) a = [1, 2, 3];`, which can be nested, with `LEN`, `PUSH`, `POP` and `FOR (x IN a)`
-- Dictionaries such as `DICT(STR, INT) d = {"x": 1};` with `HAS`, `REMOVE`, `LEN` and `FOR (key IN d)`
-- Dynamic `STR` with `+`, `LEN`, `s[i]` and `STR(x)`
+- Lists such as `LIST(INT) a = [1, 2, 3];` with `LEN`, `PUSH` and `POP`
+- Dictionaries such as `DICT(STR, INT) d = {"x": 1};` with `HAS`, `REMOVE` and `LEN`
+- Lists and dictionaries can be nested in each other, compared with `==`, and printed with `SAY`
+- `FOR (x IN collection INDEX i)` over lists, dictionaries and texts
+- Dynamic `STR` with `+`, comparison, `LEN`, `s[i]`, and `{value}` interpolation in every `"..."`
+- Conversions between numbers, `STR` and `CHAR`, such as `INT("42")` and `CHAR(65)`
+- Bitwise operators `& | ^ ~ << >>`, and hex and binary literals
 - Copies of texts, lists and dictionaries are independent and freed automatically
 - `NULL` only for types marked `?`, checked before use
 - `IF (..)` / `ELIF (..)` / `ELSE`, `WHILE (..)`, `FOR (..)`, `SWITCH (..)`
-- `SAY(...)` with `{value}` inside text, and `SLEEP(seconds)`
+- Error handling with `ATTEMPT` / `OTHERWISE` and `FAIL("message")`
+- `SAY(...)` and `SLEEP(seconds)`
 
 The full rules are in [docs/v1.md](docs/v1.md).
 
@@ -107,7 +112,5 @@ tests/       example programs you can run
 
 - Very deep recursion crashes without a clear message.
 - No classes or imports yet.
-- `STR` values cannot be compared yet.
-- Lists and dictionaries cannot hold `NULL` or be printed with one `SAY`.
-- Dictionaries cannot be stored in lists, and dictionary values cannot be lists or dictionaries.
 - CUEs cannot read top-level variables or constants.
+- `LIST` and `DICT` cannot be ordered with `<` or `>`.
