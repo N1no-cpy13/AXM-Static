@@ -98,7 +98,8 @@ FOR (i IN 5) {
 - `SAY(...)` and `SLEEP(seconds)`
 - Methods such as `SPLIT`, `REPLACE` and `UPPER` for `STR`, and `SORT`, `FIND` and `JOIN` for lists
 - `ENUM` types, such as `ENUM Color { RED, GREEN }`
-- Top-level constants that every `CUE` can read
+- Top-level constants that every `CUE` can read, and `SHARED` variables that every `CUE` can change
+- Ranges such as `FOR (i IN 1..5)` and `text[0..3]`, `++` and `--`, and `/* block comments */`
 - Optional modules: `@LOAD <math>` and `@LOAD <random>`
 
 The full rules are in [docs/v2.md](docs/v2.md).
@@ -114,7 +115,7 @@ tests/       example programs you can run
 
 ## Known limitations
 
-- Very deep recursion crashes without a clear message.
+- Recursion stops with an error after 200,000 levels, or earlier when the stack is nearly full.
 - No classes or imports yet.
-- CUEs cannot read top-level variables.
+- CUEs can only use top-level variables marked `SHARED`.
 - `LIST` and `DICT` cannot be ordered with `<` or `>`.
