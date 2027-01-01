@@ -28,14 +28,16 @@ public:
         Program result;
         while (check(TokenKind::KwLoad)) {
             const std::string name = cur().text;
-            if (name != "math" && name != "random")
-                fail("unknown module <" + name + ">, there are <math> and <random>");
+            if (name != "math" && name != "random" && name != "file")
+                fail("unknown module <" + name + ">, there are <math>, <random>, and <file>");
             if (!result.loads.insert(name).second) fail("<" + name + "> is loaded twice");
             advance();
         }
         while (!check(TokenKind::EndOfFile)) {
             if (check(TokenKind::KwEnum))
                 result.enums.push_back(skipEnum());
+            else if (check(TokenKind::KwShared))
+                result.statements.push_back(shared());
             else if (check(TokenKind::KwCue))
                 result.tasks.push_back(task());
             else
@@ -62,6 +64,17 @@ private:
         const auto info = enums.at(cur().text);
         while (!match(TokenKind::RBrace)) advance();
         return info;
+    }
+
+    // SHARED INT x = 0;
+    StmtPtr shared() {
+        advance();  // SHARED
+        StmtPtr s = statement();
+        if (s->kind != Stmt::Kind::VarDecl) fail("SHARED goes before a variable declaration");
+        if (s->constant)
+            throw CompileError(s->line, "CUEs can already read constants, remove SHARED or !");
+        s->shared = true;
+        return s;
     }
 
     bool atEnumName() const {
@@ -192,6 +205,10 @@ private:
                 s->name = expect(TokenKind::Identifier, "loop variable").text;
                 expect(TokenKind::KwIn, "IN");
                 s->expr = expression();
+                if (match(TokenKind::DotDot)) {  // start..end
+                    s->start = std::move(s->expr);
+                    s->expr = expression();
+                }
                 if (match(TokenKind::KwIndex))
                     s->indexName = expect(TokenKind::Identifier, "index variable").text;
                 expect(TokenKind::RParen, "')'");
@@ -228,6 +245,8 @@ private:
                 fail("CUE is only allowed at the top level");
             case TokenKind::KwEnum:
                 fail("ENUM is only allowed at the top level");
+            case TokenKind::KwShared:
+                fail("SHARED is only allowed at the top level");
             case TokenKind::KwLoad:
                 fail("@LOAD is only allowed at the start of the file");
             default:
@@ -259,7 +278,9 @@ private:
         }
 
         ExprPtr e = expression();
-        if (cur().kind >= TokenKind::Assign && cur().kind <= TokenKind::ShiftRightAssign) {
+        const bool step = check(TokenKind::PlusPlus) || check(TokenKind::MinusMinus);
+        if (step ||
+            (cur().kind >= TokenKind::Assign && cur().kind <= TokenKind::ShiftRightAssign)) {
             auto s = make(Stmt::Kind::Assign, line);
             if (e->kind == Expr::Kind::Name) {
                 s->name = e->text;
@@ -269,8 +290,14 @@ private:
             } else {
                 fail("only a variable or a LIST/DICT item can be assigned");
             }
-            s->op = advance().text;
-            s->expr = expression();
+            if (step) {  // x++ is x += 1
+                s->step = true;
+                s->op = advance().text == "++" ? "+=" : "-=";
+                s->expr = makeExpr(Expr::Kind::Int, "1", line);
+            } else {
+                s->op = advance().text;
+                s->expr = expression();
+            }
             endStatement();
             return s;
         }
@@ -304,8 +331,12 @@ private:
         s->body = block();
         if (check(TokenKind::KwElif))
             s->elseBody.push_back(ifStatement());
-        else if (match(TokenKind::KwElse))
-            s->elseBody = block();
+        else if (match(TokenKind::KwElse)) {
+            if (check(TokenKind::KwIf))  // ELSE IF is the same as ELIF
+                s->elseBody.push_back(ifStatement());
+            else
+                s->elseBody = block();
+        }
         return s;
     }
 
@@ -528,6 +559,11 @@ private:
                 auto item = makeExpr(Expr::Kind::Index, "[]", line);
                 item->args.push_back(std::move(e));
                 item->args.push_back(expression());
+                if (match(TokenKind::DotDot)) {  // x[a..b] is x.SLICE(a, b)
+                    item->kind = Expr::Kind::Method;
+                    item->text = "SLICE";
+                    item->args.push_back(expression());
+                }
                 expect(TokenKind::RBracket, "']'");
                 e = std::move(item);
             } else if (match(TokenKind::Dot)) {

@@ -12,13 +12,14 @@ const char* tokenName(TokenKind kind) {
         "CUE", "RETURN", "IF", "ELIF", "ELSE", "WHILE", "FOR", "IN",
         "BREAK", "CONTINUE", "SAY", "AND", "OR", "NOT",
         "TRUE", "FALSE", "TYPE", "VOID",
-        "SWITCH", "CASE", "DEFAULT", "LIST", "NULL", "DICT", "INDEX", "ATTEMPT", "OTHERWISE", "ENUM", "@LOAD",
+        "SWITCH", "CASE", "DEFAULT", "LIST", "NULL", "DICT", "INDEX", "ATTEMPT", "OTHERWISE", "ENUM", "@LOAD", "SHARED",
         "+", "-", "*", "/", "%",
         "&", "|", "^", "~", "<<", ">>",
         "=", "+=", "-=", "*=", "/=", "%=",
         "&=", "|=", "^=", "<<=", ">>=",
         "==", "!=", "<", ">", "<=", ">=",
         "->", "!", "(", ")", "{", "}", ",", ";", "[", "]", ".", "?", ":",
+        "++", "--", "..",
         "end of file"};
     return names[static_cast<int>(kind)];
 }
@@ -37,6 +38,7 @@ const std::unordered_map<std::string, TokenKind> KEYWORDS = {
     {"DEFAULT", TokenKind::KwDefault},
     {"LIST", TokenKind::KwList},     {"NULL", TokenKind::KwNull},
     {"DICT", TokenKind::KwDict},     {"ENUM", TokenKind::KwEnum},
+    {"SHARED", TokenKind::KwShared},
     {"INDEX", TokenKind::KwIndex},
     {"ATTEMPT", TokenKind::KwAttempt}, {"OTHERWISE", TokenKind::KwOtherwise},
     {"AND", TokenKind::KwAnd},       {"OR", TokenKind::KwOr},
@@ -59,6 +61,8 @@ const std::pair<const char*, TokenKind> OPERATORS[] = {
     {"^=", TokenKind::CaretAssign},   {"&", TokenKind::Amp},
     {"|", TokenKind::Pipe},           {"^", TokenKind::Caret},
     {"~", TokenKind::Tilde},
+    {"++", TokenKind::PlusPlus},      {"--", TokenKind::MinusMinus},
+    {"..", TokenKind::DotDot},
     {"+=", TokenKind::PlusAssign},    {"-=", TokenKind::MinusAssign},
     {"*=", TokenKind::StarAssign},    {"/=", TokenKind::SlashAssign},
     {"%=", TokenKind::PercentAssign}, {"==", TokenKind::Equal},
@@ -99,6 +103,8 @@ public:
                 ++pos;
             } else if (c == '/' && peek(1) == '/') {
                 while (pos < src.size() && peek() != '\n') ++pos;
+            } else if (c == '/' && peek(1) == '*') {
+                blockComment();
             } else if (c == '@') {
                 lexLoad();
             } else if (isDigit(c)) {
@@ -133,9 +139,17 @@ private:
         return pos + offset < src.size() ? src[pos + offset] : '\0';
     }
 
+    // /* ... */ over any number of lines, not nested
+    void blockComment() {
+        const size_t close = src.find("*/", pos + 2);
+        if (close == std::string::npos) fail("comment is not closed, add */");
+        for (; pos < close + 2; ++pos)
+            if (src[pos] == '\n') ++line;
+    }
+
     // @LOAD <name>, alone on its line
     void lexLoad() {
-        const char* usage = "write it as @LOAD <math> or @LOAD <random>";
+        const char* usage = "write it as @LOAD <name>, such as @LOAD <math>";
         if (src.compare(pos, 5, "@LOAD") != 0 || isNameChar(peek(5))) fail(usage);
         pos += 5;
         const auto blanks = [&] {
@@ -151,7 +165,7 @@ private:
         ++pos;
         blanks();
         if (peek() == ';') fail("@LOAD takes no ';'");
-        if (pos < src.size() && peek() != '\n' && !(peek() == '/' && peek(1) == '/'))
+        if (pos < src.size() && peek() != '\n' && !(peek() == '/' && (peek(1) == '/' || peek(1) == '*')))
             fail("@LOAD must be alone on its line");
         add(TokenKind::KwLoad, name);
     }
@@ -184,7 +198,7 @@ private:
             while (isDigit(peek())) ++pos;
         }
         const std::string text = src.substr(start, pos - start);
-        if (isNameChar(peek()) || peek() == '.')
+        if (isNameChar(peek()) || (peek() == '.' && peek(1) != '.'))
             fail("invalid number '" + text + peek() + "'");
 
         if (!isFloat) {

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
+#include <set>
 #include <unordered_map>
 
 #include <llvm/Config/llvm-config.h>
@@ -63,11 +64,15 @@ public:
                 builder.CreateStore(&arg, slot);
                 scopes.back()[p.name] = {slot, p.type};
             }
+            Value* deep = runtime("axms_enter", builder.getInt32Ty(), {});
+            failIf(builder.CreateICmpNE(deep, builder.getInt32(0)), task.line,
+                   "CUE '" + task.name + "' went too deep, check that its recursion ends");
             for (const auto& s : task.body) statement(*s);
             if (!terminated()) {
                 // the checker guarantees a value-returning task never gets here
                 if (task.returnType == Type::Void) {
                     freeFrom(0);
+                    leave();
                     builder.CreateRetVoid();
                 } else {
                     builder.CreateUnreachable();
@@ -80,6 +85,7 @@ public:
         startFunction(llvm::Function::Create(
             mainType, llvm::Function::ExternalLinkage, "main", module));
         inMain = true;
+        callRuntime("axms_start", {});
         // global constants get their value before anything can call a CUE
         for (const auto& s : program.statements)
             if (s->global) {
@@ -249,7 +255,8 @@ private:
 
     // a new heap value that someone must free: anything but a variable or literal text
     static bool temporary(const Expr& e) {
-        return e.type.managed() && e.kind != Expr::Kind::Name &&
+        // a SHARED variable is copied: a CUE could replace it while it is in use
+        return e.type.managed() && (e.kind != Expr::Kind::Name || e.shared) &&
                e.kind != Expr::Kind::Str && e.kind != Expr::Kind::Null;
     }
 
@@ -286,6 +293,8 @@ private:
         if (v.type.managed()) release(load(v), v.type);
     }
 
+    void leave() { callRuntime("axms_leave", {}); }
+
     // ---------- errors ----------
     // leave for the nearest OTHERWISE, or for the caller; frees on the way
     void raise() {
@@ -297,8 +306,10 @@ private:
             callRuntime("axms_uncaught", {});
             builder.CreateUnreachable();
         } else if (returnType == Type::Void) {
+            leave();
             builder.CreateRetVoid();
         } else {
+            leave();
             builder.CreateRet(llvm::Constant::getNullValue(typeOf(returnType)));
         }
     }
@@ -361,9 +372,11 @@ private:
                 if (s.expr) {
                     Value* value = owned(*s.expr, returnType);
                     freeFrom(0);
+                    leave();
                     builder.CreateRet(value);
                 } else {
                     freeFrom(0);
+                    leave();
                     builder.CreateRetVoid();
                 }
                 break;
@@ -648,11 +661,13 @@ private:
     }
 
     void forStatement(const Stmt& s) {
-        Value* limit = expression(*s.expr);  // evaluated once
+        // both evaluated once
+        Value* first = s.start ? expression(*s.start) : builder.getInt64(0);
+        Value* limit = expression(*s.expr);
         // hidden counter: assigning to the loop variable cannot break the loop
         auto* counter = newSlot(builder.getInt64Ty(), "counter");
         auto* variable = newSlot(builder.getInt64Ty(), s.name);
-        builder.CreateStore(builder.getInt64(0), counter);
+        builder.CreateStore(first, counter);
 
         BasicBlock* test = newBlock("for");
         BasicBlock* body = newBlock("body");
@@ -784,7 +799,7 @@ private:
                 // the checker proved it is not NULL here
                 if (v.type.nullable && !e.type.nullable)
                     value = builder.CreateExtractValue(value, 1);
-                return value;
+                return e.shared ? clone(value, e.type) : value;
             }
             case Expr::Kind::Null:
                 return llvm::Constant::getNullValue(typeOf(e.type));
@@ -877,14 +892,17 @@ private:
             node = node->args[0].get();
         }
         path.root = node;
-        path.value = expression(*node);
+        // a SHARED variable is read in walk(), after the CUEs in the positions ran
+        path.value = isShared(*node) ? nullptr : expression(*node);
         for (const Expr* step : path.steps)
             path.positions.push_back(expression(*step->args[1]));
         return path;
     }
 
+    static bool isShared(const Expr& e) { return e.kind == Expr::Kind::Name && e.shared; }
+
     Value* walk(const Path& path) {
-        Value* value = path.value;
+        Value* value = isShared(*path.root) ? load(find(path.root->text)) : path.value;
         for (size_t i = 0; i < path.steps.size(); ++i) {
             const Expr& step = *path.steps[i];
             Value* address =
@@ -899,7 +917,7 @@ private:
     void finish(const Path& path) {
         for (size_t i = 0; i < path.steps.size(); ++i)
             discard(*path.steps[i]->args[1], path.positions[i]);
-        discard(*path.root, path.value);
+        if (!isShared(*path.root)) discard(*path.root, path.value);
     }
 
     Value* index(const Expr& e) {
@@ -1055,6 +1073,33 @@ private:
         return result;
     }
 
+    // ---------- @LOAD <file> ----------
+    static bool isFileFunction(const std::string& name) {
+        static const std::set<std::string> names = {
+            "READ", "READ_LINES", "READ_LINE", "COUNT_LINES", "FILE_HAS", "WRITE",
+            "APPEND", "APPEND_LINE", "WRITE_LINES", "REPLACE_IN_FILE", "EXISTS",
+            "IS_FILE", "IS_DIR", "SIZE", "MODIFIED", "TOUCH", "DELETE", "COPY", "MOVE",
+            "MAKE_DIR", "MAKE_DIRS", "REMOVE_DIR", "LIST_DIR", "LIST_TREE",
+            "CURRENT_DIR", "JOIN_PATH", "BASE_NAME", "DIR_NAME", "EXTENSION", "STEM",
+            "ABSOLUTE_PATH"};
+        return names.count(name) > 0;
+    }
+
+    // every one is axms_file_<name>(values..., line) and may fail
+    Value* fileCall(const Expr& e, const std::vector<Value*>& values) {
+        std::string function = "axms_file_";
+        for (char c : e.text) function += static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
+        std::vector<Value*> args = values;
+        args.push_back(builder.getInt32(e.line));
+        const bool boolean = e.type == Type::Bool;
+        llvm::Type* type = boolean ? builder.getInt32Ty() : typeOf(e.type);
+        Value* result = runtime(function, type, args);
+        check();
+        for (size_t i = 0; i < values.size(); ++i) discard(*e.args[i], values[i]);
+        if (e.type == Type::Void) return nullptr;
+        return boolean ? builder.CreateICmpNE(result, builder.getInt32(0)) : result;
+    }
+
     // ---------- @LOAD <math> and @LOAD <random> ----------
     Value* widen(Value* value, const Type& type) {
         return isSigned(type) ? builder.CreateSExt(value, builder.getInt64Ty())
@@ -1087,6 +1132,7 @@ private:
 
         std::vector<Value*> v;
         for (const auto& arg : e.args) v.push_back(expression(*arg));
+        if (isFileFunction(name)) return fileCall(e, v);
         const Type first = e.args.empty() ? Type() : e.args[0]->type;
 
         if (name == "SEED") {

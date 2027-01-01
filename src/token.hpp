@@ -9,7 +9,7 @@ enum class TokenKind {
     KwCue, KwReturn, KwIf, KwElif, KwElse, KwWhile, KwFor, KwIn,
     KwBreak, KwContinue, KwSay, KwAnd, KwOr, KwNot,
     KwTrue, KwFalse, TypeName, KwVoid,
-    KwSwitch, KwCase, KwDefault, KwList, KwNull, KwDict, KwIndex, KwAttempt, KwOtherwise, KwEnum, KwLoad,
+    KwSwitch, KwCase, KwDefault, KwList, KwNull, KwDict, KwIndex, KwAttempt, KwOtherwise, KwEnum, KwLoad, KwShared,
     // operators and punctuation
     Plus, Minus, Star, Slash, Percent,
     Amp, Pipe, Caret, Tilde, ShiftLeft, ShiftRight,
@@ -18,6 +18,7 @@ enum class TokenKind {
     Equal, NotEqual, Less, Greater, LessEqual, GreaterEqual,
     Arrow, Bang, LParen, RParen, LBrace, RBrace, Comma, Semicolon,
     LBracket, RBracket, Dot, Question, Colon,
+    PlusPlus, MinusMinus, DotDot,
     EndOfFile
 };
 

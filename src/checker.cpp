@@ -60,6 +60,7 @@ public:
     void run(Program& program) {
         math = program.loads.count("math") > 0;
         random = program.loads.count("random") > 0;
+        file = program.loads.count("file") > 0;
         for (const auto& info : program.enums) {
             if (isBuiltin(info->name))
                 fail(info->line, info->name + " is built in");
@@ -82,8 +83,12 @@ public:
         current = nullptr;
         scopes.assign(1, {});
         for (StmtPtr& s : program.statements) {
-            if (s->kind != Stmt::Kind::VarDecl || !s->constant || !fixed(*s->expr))
-                continue;
+            if (s->kind != Stmt::Kind::VarDecl || !(s->constant || s->shared)) continue;
+            if (!fixed(*s->expr)) {
+                if (!s->shared) continue;  // an ordinary constant of the top-level code
+                fail(s->line, "SHARED '" + s->name + "' needs a start value that is known "
+                              "without running the program");
+            }
             s->global = true;
             statement(*s);
         }
@@ -108,20 +113,47 @@ public:
     }
 
 private:
-    struct Variable { Type type; bool constant; };
+    struct Variable { Type type; bool constant; bool shared; };
     using Scope = std::unordered_map<std::string, Variable>;
     std::unordered_map<std::string, const Task*> tasks;
     std::unordered_map<std::string, bool> topLevelNames;
     std::vector<Scope> scopes;
     const Task* current = nullptr;
     int loops = 0;
-    bool math = false, random = false;  // @LOAD
+    bool math = false, random = false, file = false;  // @LOAD
     std::set<std::string> enumNames;
     Names checked;                    // nullable variables known to hold a value
     std::vector<std::string> killed;  // every time such knowledge was lost
 
     [[noreturn]] static void fail(int line, const std::string& message) {
         throw CompileError(line, message);
+    }
+
+    struct Signature { std::vector<Type> params; Type result; };
+
+    // every function of @LOAD <file> has fixed types
+    static const std::unordered_map<std::string, Signature>& fileFunctions() {
+        static const Type s = Type::Str, i = Type::Int64, b = Type::Bool, v = Type::Void;
+        static const Type lines = Type::listOf(Type::Str);
+        static const std::unordered_map<std::string, Signature> table = {
+            {"READ", {{s}, s}},            {"READ_LINES", {{s}, lines}},
+            {"READ_LINE", {{s, i}, s}},    {"COUNT_LINES", {{s}, i}},
+            {"FILE_HAS", {{s, s}, b}},     {"WRITE", {{s, s}, v}},
+            {"APPEND", {{s, s}, v}},       {"APPEND_LINE", {{s, s}, v}},
+            {"WRITE_LINES", {{s, lines}, v}},
+            {"REPLACE_IN_FILE", {{s, s, s}, i}},
+            {"EXISTS", {{s}, b}},          {"IS_FILE", {{s}, b}},
+            {"IS_DIR", {{s}, b}},          {"SIZE", {{s}, i}},
+            {"MODIFIED", {{s}, i}},        {"TOUCH", {{s}, v}},
+            {"DELETE", {{s}, v}},          {"COPY", {{s, s}, v}},
+            {"MOVE", {{s, s}, v}},         {"MAKE_DIR", {{s}, v}},
+            {"MAKE_DIRS", {{s}, v}},       {"REMOVE_DIR", {{s}, v}},
+            {"LIST_DIR", {{s}, lines}},    {"LIST_TREE", {{s}, lines}},
+            {"CURRENT_DIR", {{}, s}},      {"JOIN_PATH", {{s, s}, s}},
+            {"BASE_NAME", {{s}, s}},       {"DIR_NAME", {{s}, s}},
+            {"EXTENSION", {{s}, s}},       {"STEM", {{s}, s}},
+            {"ABSOLUTE_PATH", {{s}, s}}};
+        return table;
     }
 
     // functions that exist only after their @LOAD
@@ -134,11 +166,12 @@ private:
         static const std::set<std::string> inRandom = {
             "RANDOM", "RANDOM_FLOAT", "RANDOM_BOOL", "CHANCE",
             "CHOICE", "SAMPLE", "SHUFFLE", "SEED"};
+        if (fileFunctions().count(name)) return "file";
         return inMath.count(name) ? "math" : inRandom.count(name) ? "random" : nullptr;
     }
 
     bool loaded(const std::string& module) const {
-        return module == "math" ? math : random;
+        return module == "math" ? math : module == "file" ? file : random;
     }
 
     // a name that a loaded module owns
@@ -151,7 +184,9 @@ private:
     // a value that is known without running the program
     bool fixed(const Expr& e) const {
         switch (e.kind) {
-            case Expr::Kind::Name: return (math && (e.text == "PI" || e.text == "E")) || find(e.text);
+            case Expr::Kind::Name:
+                return (math && (e.text == "PI" || e.text == "E")) ||
+                       (find(e.text) && !find(e.text)->shared);
             case Expr::Kind::Index:
             case Expr::Kind::Method: return false;
             case Expr::Kind::Call:
@@ -213,11 +248,11 @@ private:
     }
 
     void declare(int line, const std::string& name, Type type,
-                 bool constant = false) {
+                 bool constant = false, bool shared = false) {
         if (find(name)) fail(line, "variable '" + name + "' already exists");
         if (isBuiltin(name) || enumNames.count(name))
             fail(line, "'" + name + "' cannot be used as a variable name");
-        scopes.back()[name] = {type, constant};
+        scopes.back()[name] = {type, constant, shared};
         checked.erase(name);
     }
 
@@ -241,6 +276,9 @@ private:
     }
 
     static std::string mayBeNull(const Expr& e) {
+        if (e.kind == Expr::Kind::Name && e.shared)
+            return "SHARED '" + e.text + "' may be NULL and a CUE can change it, "
+                   "copy it to a local variable and check that";
         const std::string what =
             e.kind == Expr::Kind::Name ? "'" + e.text + "'" : "this value";
         const std::string name = e.kind == Expr::Kind::Name ? e.text : "x";
@@ -310,7 +348,7 @@ private:
             case Stmt::Kind::VarDecl:
                 // check the value first: INT x = x is an error
                 expectType(*s.expr, s.type, "value of '" + s.name + "'");
-                declare(s.line, s.name, s.type, s.constant);
+                declare(s.line, s.name, s.type, s.constant, s.shared);
                 break;
             case Stmt::Kind::Assign: assign(s); break;
             case Stmt::Kind::If: {
@@ -344,6 +382,11 @@ private:
                 // FOR (i IN n) counts; over a LIST, DICT, or STR it visits items,
                 // keys, or characters, and INDEX names the position
                 s.type = present(*s.expr, Type::Int64);
+                if (s.start) {  // a..b counts from a up to, not including, b
+                    expectType(*s.start, Type::Int64, "start of the range");
+                    if (s.type != Type::Int64)
+                        fail(s.line, "the end of a range must be INT, got " + typeName(s.type));
+                }
                 const bool each = s.type.isList() || s.type.isDict() || s.type == Type::Str;
                 if (!each && s.type != Type::Int64)
                     fail(s.line, "FOR needs an INT, LIST, DICT, or STR, got " + typeName(s.type));
@@ -437,7 +480,7 @@ private:
         if (find(s.name)->constant)
             fail(s.line, "'" + s.name + "' is constant (declared with !)");
         const bool wasNullable = type.nullable;
-        const bool known = checked.count(s.name) > 0;
+        const bool known = checked.count(s.name) > 0 && !find(s.name)->shared;
 
         if (s.target) {
             type = expression(*s.target);  // the type of the item
@@ -452,6 +495,8 @@ private:
         }
         if (s.target && s.op != "=" && type.nullable)
             fail(s.line, "this item may be NULL, copy it to a variable and check it first");
+        if (s.step && !isInteger(type))
+            fail(s.line, "++ and -- only work on integers");
         const bool append = s.op == "+=" && type == Type::Str;
         if (s.op != "=" && isBitOp(s.op.substr(0, s.op.size() - 1))) {
             if (!isInteger(type)) fail(s.line, s.op + " only works on integers");
@@ -491,7 +536,10 @@ private:
                     return e.type = decimal(e, hint.notNull());
                 }
                 const Type declared = lookup(e.line, e.text);
-                return e.type = checked.count(e.text) ? declared.notNull() : declared;
+                e.shared = find(e.text)->shared;
+                // a CUE call could set a SHARED variable to NULL after a check
+                return e.type = checked.count(e.text) && !e.shared ? declared.notNull()
+                                                                   : declared;
             }
             case Expr::Kind::Null:
                 if (!hint.nullable)
@@ -663,6 +711,14 @@ private:
     // the functions of @LOAD <math> and @LOAD <random>
     Type builtin(Expr& e, Type hint) {
         const std::string& name = e.text;
+        const auto entry = fileFunctions().find(name);
+        if (entry != fileFunctions().end()) {
+            const Signature& signature = entry->second;
+            count(e, signature.params.size());
+            for (size_t i = 0; i < e.args.size(); ++i)
+                expectType(*e.args[i], signature.params[i], "value of " + name + "()");
+            return signature.result;
+        }
         hint = hint.notNull();
         const Type floatHint = isFloating(hint) ? hint : Type(Type::Float64);
         const auto wrong = [&](const std::string& wanted, const Type& got) {

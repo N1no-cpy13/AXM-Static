@@ -110,6 +110,7 @@ struct Expr {
     std::vector<ExprPtr> args;  // operands, arguments, or list elements
     int line;
     Type type = Type::Void;     // filled by the checker
+    bool shared = false;        // Name of a SHARED variable, filled by the checker
 };
 
 struct Stmt;
@@ -125,7 +126,10 @@ struct Stmt {
     int line;
     Type type = Type::Void;      // VarDecl, or what For runs over
     bool constant = false;       // VarDecl written as INT!
-    bool global = false;         // a top-level constant that CUEs can read
+    bool global = false;         // lives outside main: CUEs can see it
+    bool shared = false;         // VarDecl written as SHARED
+    bool step = false;           // Assign written as ++ or --
+    ExprPtr start;               // For: the first number of a..b
     std::string name;            // VarDecl, Assign, For
     std::string op;              // Assign: =, +=, ...
     ExprPtr expr;                // value, condition, limit, or subject (null: bare RETURN)
