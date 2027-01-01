@@ -12,7 +12,7 @@ const char* tokenName(TokenKind kind) {
         "CUE", "RETURN", "IF", "ELIF", "ELSE", "WHILE", "FOR", "IN",
         "BREAK", "CONTINUE", "SAY", "AND", "OR", "NOT",
         "TRUE", "FALSE", "TYPE", "VOID",
-        "SWITCH", "CASE", "DEFAULT", "LIST", "NULL", "DICT", "INDEX", "ATTEMPT", "OTHERWISE",
+        "SWITCH", "CASE", "DEFAULT", "LIST", "NULL", "DICT", "INDEX", "ATTEMPT", "OTHERWISE", "ENUM", "@LOAD",
         "+", "-", "*", "/", "%",
         "&", "|", "^", "~", "<<", ">>",
         "=", "+=", "-=", "*=", "/=", "%=",
@@ -36,7 +36,7 @@ const std::unordered_map<std::string, TokenKind> KEYWORDS = {
     {"SWITCH", TokenKind::KwSwitch}, {"CASE", TokenKind::KwCase},
     {"DEFAULT", TokenKind::KwDefault},
     {"LIST", TokenKind::KwList},     {"NULL", TokenKind::KwNull},
-    {"DICT", TokenKind::KwDict},
+    {"DICT", TokenKind::KwDict},     {"ENUM", TokenKind::KwEnum},
     {"INDEX", TokenKind::KwIndex},
     {"ATTEMPT", TokenKind::KwAttempt}, {"OTHERWISE", TokenKind::KwOtherwise},
     {"AND", TokenKind::KwAnd},       {"OR", TokenKind::KwOr},
@@ -99,6 +99,8 @@ public:
                 ++pos;
             } else if (c == '/' && peek(1) == '/') {
                 while (pos < src.size() && peek() != '\n') ++pos;
+            } else if (c == '@') {
+                lexLoad();
             } else if (isDigit(c)) {
                 lexNumber();
             } else if (isNameStart(c)) {
@@ -129,6 +131,29 @@ private:
 
     char peek(size_t offset = 0) const {
         return pos + offset < src.size() ? src[pos + offset] : '\0';
+    }
+
+    // @LOAD <name>, alone on its line
+    void lexLoad() {
+        const char* usage = "write it as @LOAD <math> or @LOAD <random>";
+        if (src.compare(pos, 5, "@LOAD") != 0 || isNameChar(peek(5))) fail(usage);
+        pos += 5;
+        const auto blanks = [&] {
+            while (peek() == ' ' || peek() == '\t' || peek() == '\r') ++pos;
+        };
+        blanks();
+        if (peek() != '<') fail(usage);
+        ++pos;
+        const size_t start = pos;
+        while (isNameChar(peek())) ++pos;
+        const std::string name = src.substr(start, pos - start);
+        if (name.empty() || peek() != '>') fail(usage);
+        ++pos;
+        blanks();
+        if (peek() == ';') fail("@LOAD takes no ';'");
+        if (pos < src.size() && peek() != '\n' && !(peek() == '/' && peek(1) == '/'))
+            fail("@LOAD must be alone on its line");
+        add(TokenKind::KwLoad, name);
     }
 
     // 0xFF and 0b1010, kept as decimal text for the later stages

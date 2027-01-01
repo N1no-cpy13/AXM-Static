@@ -1,0 +1,15 @@
+// STR methods
+STR text = "  Hello, World  ";
+STR clean = text.TRIM();
+SAY(clean, clean.UPPER(), clean.LOWER());
+SAY(clean.HAS("World"), clean.FIND("o"), clean.FIND("z"), clean.COUNT("o"));
+SAY(clean.STARTS_WITH("Hell"), clean.ENDS_WITH("ld"));
+SAY(clean.SLICE(0, 5), clean.REPLACE("o", "0"), "ab".REPEAT(3), clean.REVERSE());
+
+LIST(STR) parts = "red,green,,blue".SPLIT(",");
+SAY(parts, parts.LEN());
+SAY(parts.JOIN(" / "));
+SAY("a b".SPLIT(" ")[1].UPPER());
+
+ATTEMPT { SAY(clean.SLICE(3, 99)); }
+OTHERWISE (message, line) { SAY(message); }

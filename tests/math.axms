@@ -1,0 +1,23 @@
+@LOAD <math>
+
+SAY(ABS(-5), ABS(-2.5), SIGN(-9), SIGN(0.0));
+SAY(MIN(3, 8), MAX(2.5, 1.5), CLAMP(15, 0, 10));
+SAY(POW(2, 10), POW(-3, 3), POW(2.0, 0.5));
+SAY(GCD(48, 18), LCM(4, 6));
+SAY(SQRT(16.0), CBRT(8.0), HYPOT(3.0, 4.0));
+SAY(FLOOR(-1.5), CEIL(1.2), ROUND(2.5), TRUNC(-1.7));
+SAY(SIN(0.0), COS(0.0), TAN(0.0), ATAN2(1.0, 1.0) * 4.0 == PI);
+SAY(ASIN(1.0) * 2.0 == PI, ACOS(1.0), ATAN(0.0));
+SAY(EXP(0.0), LOG(E), LOG2(8.0), LOG10(1000.0));
+
+FLOAT32 small = SQRT(2.0);
+INT8 tiny = MAX(3, 100);
+UINT8 byte = 200;
+SAY(small, tiny, MIN(byte, 250), PI * 2.0);
+
+ATTEMPT { SAY(SQRT(-1.0)); }
+OTHERWISE (message, line) { SAY(message); }
+ATTEMPT { SAY(POW(2, 64)); }
+OTHERWISE (message, line) { SAY(message); }
+ATTEMPT { INT8 low = -128; SAY(ABS(low)); }
+OTHERWISE (message, line) { SAY(message); }

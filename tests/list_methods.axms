@@ -1,0 +1,30 @@
+// LIST methods
+LIST(INT) a = [5, 3, 9, 3];
+SAY(a.HAS(9), a.HAS(7), a.FIND(3), a.COUNT(3));
+
+a.INSERT(0, 1);
+a.INSERT(a.LEN(), 2);
+a.REMOVE(1);
+SAY(a);
+
+a.SORT();
+SAY(a, a.SLICE(1, 3));
+a.REVERSE();
+a.EXTEND(a);
+SAY(a);
+a.CLEAR();
+SAY(a, a.LEN());
+
+LIST(STR) words = ["pear", "apple"];
+words.SORT();
+words.EXTEND(["fig"]);
+SAY(words, words.HAS("fig"), words.JOIN("+"));
+
+LIST(LIST(INT)) grid = [[3, 1], [2]];
+grid[0].SORT();
+SAY(grid, grid.HAS([2]), grid.FIND([1, 3]));
+
+ATTEMPT { words.REMOVE(10); }
+OTHERWISE (message, line) { SAY(message); }
+ATTEMPT { words.INSERT(-1, "x" + "y"); }
+OTHERWISE (message, line) { SAY(message); }

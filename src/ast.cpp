@@ -8,10 +8,12 @@ std::string typeName(Type type) {
         "UINT8", "UINT16", "UINT32", "UINT64",
         "FLOAT32", "FLOAT", "BOOL", "CHAR", "STR"};
     std::string name;
-    if (type.isList())
+    if (type.isEnum())
+        name = type.enumeration->name;
+    else if (type.isList())
         name = "LIST(" + typeName(type.element()) + ")";
     else if (type.isDict())
-        name = std::string("DICT(") + names[type.key] + ", " + typeName(type.element()) + ")";
+        name = "DICT(" + typeName(type.keyType()) + ", " + typeName(type.element()) + ")";
     else
         name = names[type.kind];
     if (type.nullable) name += "?";

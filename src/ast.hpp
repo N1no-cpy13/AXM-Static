@@ -2,12 +2,20 @@
 #pragma once
 #include <memory>
 #include <ostream>
+#include <set>
 #include <string>
 #include <vector>
 
 // A type is a base kind, possibly nullable (written with ?).
 // LIST and DICT describe their content with another Type, so they nest freely.
 // Void: a CUE without "->". INT is Int64 and FLOAT is Float64.
+// ENUM Name { A, B, C }
+struct EnumInfo {
+    std::string name;
+    std::vector<std::string> members;
+    int line;
+};
+
 struct Type {
     enum Kind {
         Void,
@@ -15,12 +23,13 @@ struct Type {
         UInt8, UInt16, UInt32, UInt64,
         Float32, Float64,
         Bool, Char, Str,
-        List, Dict
+        List, Dict, Enum
     };
     Kind kind;
     bool nullable = false;             // may also hold NULL
     Kind key = Void;                   // DICT key
     std::shared_ptr<const Type> item;  // LIST item or DICT value
+    std::shared_ptr<const EnumInfo> enumeration;  // of an ENUM, or of a DICT key
 
     Type(Kind kind_ = Void) : kind(kind_) {}
 
@@ -32,14 +41,26 @@ struct Type {
     static Type dictOf(const Type& key_, const Type& value_) {
         Type t(Dict);
         t.key = key_.kind;
+        t.enumeration = key_.enumeration;
         t.item = std::make_shared<const Type>(value_);
         return t;
     }
 
+    static Type enumOf(std::shared_ptr<const EnumInfo> info) {
+        Type t(Enum);
+        t.enumeration = std::move(info);
+        return t;
+    }
+
+    bool isEnum() const { return kind == Enum; }
     bool isList() const { return kind == List; }
     bool isDict() const { return kind == Dict; }
     Type element() const { return *item; }
-    Type keyType() const { return Type(key); }
+    Type keyType() const {
+        Type t(key);
+        t.enumeration = enumeration;
+        return t;
+    }
     Type orNull() const { Type t = *this; t.nullable = true; return t; }
     Type notNull() const { Type t = *this; t.nullable = false; return t; }
     bool plain() const { return !nullable; }
@@ -48,7 +69,8 @@ struct Type {
 };
 
 inline bool operator==(const Type& a, const Type& b) {
-    if (a.kind != b.kind || a.nullable != b.nullable || a.key != b.key) return false;
+    if (a.kind != b.kind || a.nullable != b.nullable || a.key != b.key || a.enumeration != b.enumeration)
+        return false;
     if (!a.item || !b.item) return !a.item && !b.item;
     return *a.item == *b.item;
 }
@@ -80,7 +102,8 @@ struct Expr {
         Dict,    // {k1: v1, k2: v2}  args: k1, v1, k2, v2
         Index,   // args[0][args[1]]
         Method,  // args[0].text(args[1...])
-        Text     // "a {x} b": the pieces to join
+        Text,    // "a {x} b": the pieces to join
+        Enum     // Color.RED: text is the position
     };
     Kind kind;
     std::string text;           // literal, name, operator, function, or method
@@ -102,6 +125,7 @@ struct Stmt {
     int line;
     Type type = Type::Void;      // VarDecl, or what For runs over
     bool constant = false;       // VarDecl written as INT!
+    bool global = false;         // a top-level constant that CUEs can read
     std::string name;            // VarDecl, Assign, For
     std::string op;              // Assign: =, +=, ...
     ExprPtr expr;                // value, condition, limit, or subject (null: bare RETURN)
@@ -126,6 +150,8 @@ struct Task {
 };
 
 struct Program {
+    std::set<std::string> loads;  // @LOAD <name>
+    std::vector<std::shared_ptr<const EnumInfo>> enums;
     std::vector<Task> tasks;
     Block statements;  // top-level code, run in order
 };

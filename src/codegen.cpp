@@ -44,6 +44,15 @@ public:
                 signature, llvm::Function::InternalLinkage, "axm_" + task.name, module);
         }
 
+        for (const auto& s : program.statements) {
+            if (!s->global) continue;
+            llvm::Type* type = typeOf(s->type);
+            auto* slot = new llvm::GlobalVariable(
+                module, type, false, llvm::GlobalValue::InternalLinkage,
+                llvm::Constant::getNullValue(type), "const_" + s->name);
+            globals[s->name] = {slot, s->type};
+        }
+
         for (const Task& task : program.tasks) {
             startFunction(tasks[task.name]);
             returnType = task.returnType;
@@ -71,9 +80,17 @@ public:
         startFunction(llvm::Function::Create(
             mainType, llvm::Function::ExternalLinkage, "main", module));
         inMain = true;
-        for (const auto& s : program.statements) statement(*s);
+        // global constants get their value before anything can call a CUE
+        for (const auto& s : program.statements)
+            if (s->global) {
+                Value* value = owned(*s->expr, s->type);
+                builder.CreateStore(value, globals.at(s->name).slot);
+            }
+        for (const auto& s : program.statements)
+            if (!s->global) statement(*s);
         if (!terminated()) {
             freeFrom(0);
+            for (const auto& entry : globals) freeVariable(entry.second);
             builder.CreateRet(builder.getInt32(0));
         }
 
@@ -90,7 +107,8 @@ private:
     std::unordered_map<std::string, llvm::Function*> tasks;
     std::unordered_map<std::string, const Task*> signatures;
     std::unordered_map<std::string, Value*> texts;  // constant strings
-    struct Variable { llvm::AllocaInst* slot; Type type; };
+    struct Variable { Value* slot; Type type; };
+    std::unordered_map<std::string, Variable> globals;
     std::vector<std::unordered_map<std::string, Variable>> scopes;
     Type returnType;
     // depth: the scopes that BREAK and CONTINUE leave start here
@@ -112,6 +130,7 @@ private:
             case Type::Float64: return builder.getDoubleTy();
             case Type::Bool: return builder.getInt1Ty();
             case Type::Char: return builder.getInt8Ty();
+            case Type::Enum: return builder.getInt32Ty();
             case Type::Str:
             case Type::List:
             case Type::Dict: return builder.getPtrTy();
@@ -133,6 +152,12 @@ private:
         if (type == Type::Float64) return "d";
         if (type == Type::Bool) return "b";
         if (type == Type::Char) return "c";
+        if (type.isEnum()) {  // E, then the names: ERED,GREEN
+            std::string names = "E";
+            for (const auto& member : type.enumeration->members)
+                names += (names.size() > 1 ? "," : "") + member;
+            return names;
+        }
         return "s";
     }
 
@@ -166,11 +191,13 @@ private:
             const auto it = scope->find(name);
             if (it != scope->end()) return it->second;
         }
+        const auto global = globals.find(name);
+        if (global != globals.end()) return global->second;
         throw std::runtime_error("internal compiler error: unknown " + name);
     }
 
     Value* load(const Variable& v) {
-        return builder.CreateLoad(v.slot->getAllocatedType(), v.slot);
+        return builder.CreateLoad(typeOf(v.type), v.slot);
     }
 
     Value* runtime(const std::string& name, llvm::Type* result,
@@ -513,6 +540,8 @@ private:
             callRuntime("axms_char", {builder.CreateZExt(value, builder.getInt32Ty())});
         } else if (type == Type::Str) {
             callRuntime("axms_str", {value});
+        } else if (type.isEnum()) {
+            callRuntime("axms_enum", {value, constantText(describe(type))});
         }
     }
 
@@ -747,6 +776,7 @@ private:
             case Expr::Kind::Char:
                 return builder.getInt8(static_cast<uint8_t>(e.text[0]));
             case Expr::Kind::Str: return constantText(e.text);
+            case Expr::Kind::Enum: return builder.getInt32(std::stoi(e.text));
             case Expr::Kind::Bool: return builder.getInt1(e.text == "TRUE");
             case Expr::Kind::Name: {
                 const Variable v = find(e.text);
@@ -893,40 +923,271 @@ private:
     Value* method(const Expr& e) {
         const Expr& source = *e.args[0];
         Path path = prepare(source);
-        Value* result = nullptr;
-        if (e.text == "LEN") {
-            result = runtime(heapName(source.type) + "_length",
-                             builder.getInt64Ty(), {walk(path)});
-        } else if (e.text == "PUSH") {
-            const Type item = source.type.element();
+        Value* result;
+        if (source.type == Type::Str) result = textMethod(e, path);
+        else if (source.type.isList()) result = listMethod(e, path);
+        else result = dictMethod(e, path);
+        finish(path);
+        return result;
+    }
+
+    Value* textMethod(const Expr& e, const Path& path) {
+        std::vector<Value*> values;
+        for (size_t i = 1; i < e.args.size(); ++i) values.push_back(expression(*e.args[i]));
+        std::vector<Value*> args = {walk(path)};
+        args.insert(args.end(), values.begin(), values.end());
+
+        const std::string& name = e.text;
+        std::string function = "axms_str_";
+        for (char c : name) function += static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
+        const bool fails = name == "SLICE" || name == "SPLIT" || name == "REPLACE" ||
+                           name == "REPEAT" || name == "COUNT";
+        if (fails) args.push_back(builder.getInt32(e.line));
+
+        const bool boolean = name == "HAS" || name == "STARTS_WITH" || name == "ENDS_WITH";
+        if (name == "LEN") function = "axms_str_length";
+        llvm::Type* type = boolean ? builder.getInt32Ty()
+                           : e.type == Type::Int64 ? static_cast<llvm::Type*>(builder.getInt64Ty())
+                                                   : builder.getPtrTy();
+        Value* result = runtime(function, type, args);
+        if (fails) check();
+        if (boolean) result = builder.CreateICmpNE(result, builder.getInt32(0));
+        for (size_t i = 0; i < values.size(); ++i) discard(*e.args[i + 1], values[i]);
+        return result;
+    }
+
+    Value* listMethod(const Expr& e, const Path& path) {
+        const Type listType = e.args[0]->type;
+        const Type item = listType.element();
+        const std::string& name = e.text;
+        Value* line = builder.getInt32(e.line);
+
+        if (name == "LEN")
+            return runtime("axms_list_length", builder.getInt64Ty(), {walk(path)});
+        if (name == "PUSH") {
             Value* value = owned(*e.args[1], item);
             hold(value, item);
             Value* list = walk(path);
             unhold(value);
             builder.CreateStore(value,
                                 runtime("axms_list_push", builder.getPtrTy(), {list}));
-        } else if (e.text == "POP") {  // the item now belongs to whoever receives it
-            Value* address = runtime("axms_list_pop", builder.getPtrTy(),
-                                     {walk(path), builder.getInt32(e.line)});
+            return nullptr;
+        }
+        if (name == "POP") {  // the item now belongs to whoever receives it
+            Value* address = runtime("axms_list_pop", builder.getPtrTy(), {walk(path), line});
             check();
-            result = builder.CreateLoad(typeOf(e.type), address);
-        } else {  // HAS or REMOVE
-            const Expr& key = *e.args[1];
-            Value* value = expression(key);
-            Value* holder = walk(path);
-            if (e.text == "HAS") {
-                Value* found = runtime("axms_dict_has", builder.getInt32Ty(),
-                                       {holder, keyBits(value, key.type)});
-                result = builder.CreateICmpNE(found, builder.getInt32(0));
+            return builder.CreateLoad(typeOf(e.type), address);
+        }
+        if (name == "INSERT") {
+            Value* index = expression(*e.args[1]);
+            Value* value = owned(*e.args[2], item);
+            hold(value, item);
+            Value* address = runtime("axms_list_insert", builder.getPtrTy(),
+                                     {walk(path), index, line});
+            check();
+            unhold(value);
+            builder.CreateStore(value, address);
+            return nullptr;
+        }
+        if (name == "HAS" || name == "FIND" || name == "COUNT") {
+            Value* value = owned(*e.args[1], item);
+            hold(value, item);
+            auto* needle = newSlot(typeOf(item), "needle");
+            builder.CreateStore(value, needle);
+            Value* found = runtime(name == "COUNT" ? "axms_list_count" : "axms_list_find",
+                                   builder.getInt64Ty(), {walk(path), needle});
+            unhold(value);
+            release(value, item);
+            return name == "HAS" ? builder.CreateICmpSGE(found, builder.getInt64(0)) : found;
+        }
+        if (name == "REMOVE") {
+            Value* index = expression(*e.args[1]);
+            callRuntime("axms_list_remove", {walk(path), index, line});
+            check();
+            return nullptr;
+        }
+        if (name == "SLICE") {
+            Value* start = expression(*e.args[1]);
+            Value* end = expression(*e.args[2]);
+            Value* result = runtime("axms_list_slice", builder.getPtrTy(),
+                                    {walk(path), start, end, line});
+            check();
+            return result;
+        }
+        if (name == "EXTEND") {
+            Value* other = expression(*e.args[1]);
+            callRuntime("axms_list_extend", {walk(path), other});
+            discard(*e.args[1], other);
+            return nullptr;
+        }
+        if (name == "JOIN") {
+            Value* separator = expression(*e.args[1]);
+            Value* result = runtime("axms_list_join", builder.getPtrTy(),
+                                    {walk(path), separator});
+            discard(*e.args[1], separator);
+            return result;
+        }
+        // SORT, REVERSE, CLEAR
+        const std::string function = name == "SORT" ? "axms_list_sort"
+                                     : name == "REVERSE" ? "axms_list_reverse"
+                                                         : "axms_list_clear";
+        callRuntime(function, {walk(path)});
+        return nullptr;
+    }
+
+    Value* dictMethod(const Expr& e, const Path& path) {
+        if (e.text == "LEN")
+            return runtime("axms_dict_length", builder.getInt64Ty(), {walk(path)});
+        const Expr& key = *e.args[1];
+        Value* value = expression(key);
+        Value* holder = walk(path);
+        Value* result = nullptr;
+        if (e.text == "HAS") {
+            Value* found = runtime("axms_dict_has", builder.getInt32Ty(),
+                                   {holder, keyBits(value, key.type)});
+            result = builder.CreateICmpNE(found, builder.getInt32(0));
+        } else {
+            callRuntime("axms_dict_remove",
+                        {holder, keyBits(value, key.type), builder.getInt32(e.line)});
+            check();
+        }
+        discard(key, value);
+        return result;
+    }
+
+    // ---------- @LOAD <math> and @LOAD <random> ----------
+    Value* widen(Value* value, const Type& type) {
+        return isSigned(type) ? builder.CreateSExt(value, builder.getInt64Ty())
+                              : builder.CreateZExt(value, builder.getInt64Ty());
+    }
+
+    Value* greater(Value* a, Value* b, const Type& type) {
+        if (isFloating(type)) return builder.CreateFCmpOGT(a, b);
+        return isSigned(type) ? builder.CreateICmpSGT(a, b) : builder.CreateICmpUGT(a, b);
+    }
+
+    // the largest value of an integer type
+    Value* largest(const Type& type) {
+        const int bits = bitsOf(type) - (isSigned(type) ? 1 : 0);
+        return builder.getInt64(UINT64_MAX >> (64 - bits));
+    }
+
+    Value* builtin(const Expr& e) {
+        const std::string& name = e.text;
+        Value* line = builder.getInt32(e.line);
+        llvm::Type* real = builder.getDoubleTy();
+        llvm::Type* wide = builder.getInt64Ty();
+
+        if (name == "SHUFFLE") {
+            Path path = prepare(*e.args[0]);
+            callRuntime("axms_list_shuffle", {walk(path)});
+            finish(path);
+            return nullptr;
+        }
+
+        std::vector<Value*> v;
+        for (const auto& arg : e.args) v.push_back(expression(*arg));
+        const Type first = e.args.empty() ? Type() : e.args[0]->type;
+
+        if (name == "SEED") {
+            callRuntime("axms_seed", {v[0]});
+            return nullptr;
+        }
+        if (name == "RANDOM_BOOL")
+            return builder.CreateICmpNE(
+                runtime("axms_random_bool", builder.getInt32Ty(), {}), builder.getInt32(0));
+        if (name == "CHANCE")
+            return builder.CreateICmpNE(
+                runtime("axms_chance", builder.getInt32Ty(), {v[0]}), builder.getInt32(0));
+        if (name == "RANDOM_FLOAT") {
+            Value* result;
+            if (v.empty()) {
+                result = runtime("axms_random_float", real, {});
             } else {
-                callRuntime("axms_dict_remove",
-                            {holder, keyBits(value, key.type), builder.getInt32(e.line)});
+                result = runtime("axms_random_range", real,
+                                 {builder.CreateFPCast(v[0], real),
+                                  builder.CreateFPCast(v[1], real), line});
                 check();
             }
-            discard(key, value);
+            return builder.CreateFPCast(result, typeOf(e.type));
         }
-        finish(path);
-        return result;
+        if (name == "RANDOM") {
+            Value* result = runtime("axms_random", wide,
+                                    {widen(v[0], e.type), widen(v[1], e.type),
+                                     builder.getInt32(isSigned(e.type)), line});
+            check();
+            return builder.CreateTrunc(result, typeOf(e.type));
+        }
+        if (name == "CHOICE" && first == Type::Str) {
+            Value* result = runtime("axms_str_choice", builder.getInt8Ty(), {v[0], line});
+            check();
+            discard(*e.args[0], v[0]);
+            return result;
+        }
+        if (name == "CHOICE") {
+            Value* address = runtime("axms_list_choice", builder.getPtrTy(), {v[0], line});
+            check();
+            // a copy: the list may be a temporary
+            Value* result = clone(builder.CreateLoad(typeOf(e.type), address), e.type);
+            discard(*e.args[0], v[0]);
+            return result;
+        }
+        if (name == "SAMPLE") {
+            Value* result = runtime("axms_list_sample", builder.getPtrTy(), {v[0], v[1], line});
+            check();
+            discard(*e.args[0], v[0]);
+            return result;
+        }
+
+        const bool floating = isFloating(first);
+        Value* zero = llvm::Constant::getNullValue(v[0]->getType());
+        if (name == "ABS") {
+            if (isUnsigned(first)) return v[0];
+            if (floating)
+                return builder.CreateUnaryIntrinsic(llvm::Intrinsic::fabs, v[0]);
+            // 0 - x only overflows for the smallest value, which is negative
+            Value* negative = builder.CreateICmpSLT(v[0], zero);
+            Value* flipped = arithmetic("-", zero,
+                                        builder.CreateSelect(negative, v[0], zero),
+                                        first, e.line);
+            return builder.CreateSelect(negative, flipped, v[0]);
+        }
+        if (name == "SIGN") {
+            Value* above = greater(v[0], zero, first);
+            Value* below = greater(zero, v[0], first);
+            return builder.CreateSub(builder.CreateZExt(above, wide),
+                                     builder.CreateZExt(below, wide));
+        }
+        if (name == "MIN")
+            return builder.CreateSelect(greater(v[0], v[1], first), v[1], v[0]);
+        if (name == "MAX")
+            return builder.CreateSelect(greater(v[1], v[0], first), v[1], v[0]);
+        if (name == "CLAMP") {
+            failIf(greater(v[1], v[2], first), e.line, "CLAMP() low is above high");
+            Value* low = builder.CreateSelect(greater(v[1], v[0], first), v[1], v[0]);
+            return builder.CreateSelect(greater(low, v[2], first), v[2], low);
+        }
+        if (name == "GCD" || name == "LCM" || (name == "POW" && !floating)) {
+            const std::string function = name == "GCD" ? "axms_gcd"
+                                         : name == "LCM" ? "axms_lcm" : "axms_pow_int";
+            Value* result = runtime(function, wide,
+                                    {widen(v[0], first), widen(v[1], first), largest(first),
+                                     builder.getInt32(isSigned(first)), line});
+            check();
+            return builder.CreateTrunc(result, typeOf(e.type));
+        }
+
+        // the rest work on FLOAT
+        std::vector<Value*> args;
+        for (Value* value : v) args.push_back(builder.CreateFPCast(value, real));
+        std::string function = "axms_math_";
+        for (char c : name) function += static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
+        const bool fails = name == "SQRT" || name == "ASIN" || name == "ACOS" ||
+                           name == "LOG" || name == "LOG2" || name == "LOG10";
+        if (fails) args.push_back(line);
+        Value* result = runtime(function, real, args);
+        if (fails) check();
+        return builder.CreateFPCast(result, typeOf(e.type));
     }
 
     // x == NULL and x != NULL
@@ -1094,6 +1355,9 @@ private:
         if (from.isList() || from.isDict())
             return runtime("axms_to_text", builder.getPtrTy(),
                            {value, constantText(describe(from))});
+        if (from.isEnum())
+            return runtime("axms_enum_text", builder.getPtrTy(),
+                           {value, constantText(describe(from))});
         std::string name = "axms_str_from_";
         if (isSigned(from)) {
             name += "int";
@@ -1152,11 +1416,15 @@ private:
             if (target == Type::Str) result = toText(value, from);
             else if (target == Type::Char) result = toChar(value, from, e.line);
             // a CHAR is converted like its ASCII code
-            else result = convert(value, from == Type::Char ? Type(Type::UInt8) : from,
+            else result = convert(value, from == Type::Char ? Type(Type::UInt8)
+                                         : from.isEnum()  ? Type(Type::Int32)
+                                                          : from,
                                   target, e.line);
             discard(argument, value);
             return result;
         }
+
+        if (!signatures.count(e.text)) return builtin(e);
 
         // every argument is the callee's own copy
         const Task& task = *signatures.at(e.text);

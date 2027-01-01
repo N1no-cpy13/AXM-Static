@@ -58,19 +58,41 @@ Names both(const Names& a, const Names& b) {
 class Checker {
 public:
     void run(Program& program) {
+        math = program.loads.count("math") > 0;
+        random = program.loads.count("random") > 0;
+        for (const auto& info : program.enums) {
+            if (isBuiltin(info->name))
+                fail(info->line, info->name + " is built in");
+            enumNames.insert(info->name);
+        }
+
         // collect signatures first, so a task can be called before its definition
         for (const Task& t : program.tasks) {
-            if (t.name == "SLEEP" || t.name == "FAIL")
+            if (t.name == "SLEEP" || t.name == "FAIL" || isBuiltin(t.name))
                 fail(t.line, t.name + " is built in");
+            if (enumNames.count(t.name))
+                fail(t.line, t.name + " is already the name of an ENUM");
             if (!tasks.emplace(t.name, &t).second)
                 fail(t.line, "CUE '" + t.name + "' is defined twice");
         }
         for (const Stmt* s : declarations(program.statements))
             topLevelNames[s->name] = true;
 
+        // top-level constants with a constant value are visible inside every CUE
+        current = nullptr;
+        scopes.assign(1, {});
+        for (StmtPtr& s : program.statements) {
+            if (s->kind != Stmt::Kind::VarDecl || !s->constant || !fixed(*s->expr))
+                continue;
+            s->global = true;
+            statement(*s);
+        }
+        const Scope globals = scopes.front();
+
         for (Task& t : program.tasks) {
             current = &t;
-            scopes.assign(1, {});
+            scopes.assign(1, globals);
+            scopes.emplace_back();
             checked.clear();
             for (const Param& p : t.params) declare(t.line, p.name, p.type);
             block(t.body);
@@ -93,11 +115,67 @@ private:
     std::vector<Scope> scopes;
     const Task* current = nullptr;
     int loops = 0;
+    bool math = false, random = false;  // @LOAD
+    std::set<std::string> enumNames;
     Names checked;                    // nullable variables known to hold a value
     std::vector<std::string> killed;  // every time such knowledge was lost
 
     [[noreturn]] static void fail(int line, const std::string& message) {
         throw CompileError(line, message);
+    }
+
+    // functions that exist only after their @LOAD
+    static const char* moduleOf(const std::string& name) {
+        static const std::set<std::string> inMath = {
+            "ABS", "SIGN", "MIN", "MAX", "CLAMP", "POW", "GCD", "LCM",
+            "SQRT", "CBRT", "HYPOT", "FLOOR", "CEIL", "ROUND", "TRUNC",
+            "SIN", "COS", "TAN", "ASIN", "ACOS", "ATAN", "ATAN2",
+            "EXP", "LOG", "LOG2", "LOG10"};
+        static const std::set<std::string> inRandom = {
+            "RANDOM", "RANDOM_FLOAT", "RANDOM_BOOL", "CHANCE",
+            "CHOICE", "SAMPLE", "SHUFFLE", "SEED"};
+        return inMath.count(name) ? "math" : inRandom.count(name) ? "random" : nullptr;
+    }
+
+    bool loaded(const std::string& module) const {
+        return module == "math" ? math : random;
+    }
+
+    // a name that a loaded module owns
+    bool isBuiltin(const std::string& name) const {
+        if (math && (name == "PI" || name == "E")) return true;
+        const char* module = moduleOf(name);
+        return module && loaded(module);
+    }
+
+    // a value that is known without running the program
+    bool fixed(const Expr& e) const {
+        switch (e.kind) {
+            case Expr::Kind::Name: return (math && (e.text == "PI" || e.text == "E")) || find(e.text);
+            case Expr::Kind::Index:
+            case Expr::Kind::Method: return false;
+            case Expr::Kind::Call:
+                if (typeFromName(e.text) == Type::Void) return false;
+                break;
+            default: break;
+        }
+        for (const auto& arg : e.args)
+            if (!fixed(*arg)) return false;
+        return true;
+    }
+
+    // made only of number literals (PI and E count)
+    bool flexible(const Expr& e) const {
+        if (math && e.kind == Expr::Kind::Name && (e.text == "PI" || e.text == "E")) return true;
+        if (e.kind == Expr::Kind::Unary)
+            return (e.text == "-" || e.text == "~") && flexible(*e.args[0]);
+        if (e.kind == Expr::Kind::Binary) {
+            const std::string& op = e.text;
+            const bool numeric = op == "+" || op == "-" || op == "*" || op == "/" ||
+                                 op == "%" || isBitOp(op);
+            return numeric && flexible(*e.args[0]) && flexible(*e.args[1]);
+        }
+        return untyped(e);
     }
 
     static std::vector<const Stmt*> declarations(const Block& b) {
@@ -137,6 +215,8 @@ private:
     void declare(int line, const std::string& name, Type type,
                  bool constant = false) {
         if (find(name)) fail(line, "variable '" + name + "' already exists");
+        if (isBuiltin(name) || enumNames.count(name))
+            fail(line, "'" + name + "' cannot be used as a variable name");
         scopes.back()[name] = {type, constant};
         checked.erase(name);
     }
@@ -149,8 +229,8 @@ private:
     Type lookup(int line, const std::string& name) const {
         if (const Variable* variable = find(name)) return variable->type;
         if (current && topLevelNames.count(name))
-            fail(line, "a CUE cannot read top-level variable '" + name +
-                           "', pass it as a parameter");
+            fail(line, "a CUE cannot read '" + name + "': pass it as a parameter, "
+                           "or make it a top-level constant with a constant value");
         fail(line, "variable '" + name + "' is not declared");
     }
 
@@ -284,8 +364,9 @@ private:
             }
             case Stmt::Kind::Switch: {
                 const Type subject = present(*s.expr);
-                if (!isInteger(subject) && subject != Type::Char && subject != Type::Str)
-                    fail(s.line, "SWITCH needs an integer, CHAR, or STR, got " +
+                if (!isInteger(subject) && subject != Type::Char && subject != Type::Str &&
+                    !subject.isEnum())
+                    fail(s.line, "SWITCH needs an integer, CHAR, STR, or ENUM, got " +
                                      typeName(subject));
                 const Names before = checked;
                 Names after;
@@ -402,7 +483,13 @@ private:
             case Expr::Kind::Char: return e.type = Type::Char;
             case Expr::Kind::Str: return e.type = Type::Str;
             case Expr::Kind::Bool: return e.type = Type::Bool;
+            case Expr::Kind::Enum: return e.type;
             case Expr::Kind::Name: {
+                if (math && (e.text == "PI" || e.text == "E")) {
+                    e.kind = Expr::Kind::Float;
+                    e.text = e.text == "PI" ? "3.141592653589793" : "2.718281828459045";
+                    return e.type = decimal(e, hint.notNull());
+                }
                 const Type declared = lookup(e.line, e.text);
                 return e.type = checked.count(e.text) ? declared.notNull() : declared;
             }
@@ -422,7 +509,7 @@ private:
                 return e.type = Type::Str;
             case Expr::Kind::Unary: return e.type = unary(e, hint);
             case Expr::Kind::Binary: return e.type = binary(e, hint);
-            case Expr::Kind::Call: return e.type = call(e);
+            case Expr::Kind::Call: return e.type = call(e, hint);
         }
         return Type::Void;
     }
@@ -434,7 +521,7 @@ private:
             // an item with a known type decides the type of the literals
             Expr* first = e.args[0].get();
             for (const auto& arg : e.args)
-                if (!untyped(*arg)) {
+                if (!flexible(*arg)) {
                     first = arg.get();
                     break;
                 }
@@ -476,48 +563,182 @@ private:
         return source.isList() ? source.element() : Type(Type::Char);
     }
 
+    // the variable that a changing method or SHUFFLE() writes into
+    void changeable(const Expr& target, const std::string& what) {
+        const Expr* root = &target;  // a variable, or something inside one
+        while (root->kind == Expr::Kind::Index &&
+               (root->args[0]->type.isList() || root->args[0]->type.isDict()))
+            root = root->args[0].get();
+        if (root->kind != Expr::Kind::Name) fail(target.line, what + " needs a variable");
+        if (find(root->text)->constant)
+            fail(target.line, "'" + root->text + "' is constant (declared with !)");
+    }
+
+    static bool sortable(const Type& t) {
+        return !t.nullable && (isNumber(t) || t == Type::Char || t == Type::Str ||
+                               t == Type::Bool || t.isEnum());
+    }
+
     Type method(Expr& e) {
         Expr& target = *e.args[0];
         const Type source = present(target);
         const std::string& name = e.text;
 
-        size_t wanted = 0;
-        bool known = false, changes = false;
+        std::vector<Type> params;
+        Type result = Type::Void;
+        bool changes = false;
+        const Type integer = Type::Int64, text = Type::Str, boolean = Type::Bool;
+        const auto is = [&](std::initializer_list<const char*> names) {
+            for (const char* n : names)
+                if (name == n) return true;
+            return false;
+        };
+        bool known = true;
         if (source.isList()) {
-            known = name == "LEN" || name == "PUSH" || name == "POP";
-            changes = name == "PUSH" || name == "POP";
-            wanted = name == "PUSH" ? 1 : 0;
+            const Type item = source.element();
+            if (name == "LEN") result = integer;
+            else if (name == "PUSH") { params = {item}; changes = true; }
+            else if (name == "POP") { result = item; changes = true; }
+            else if (name == "HAS") { params = {item}; result = boolean; }
+            else if (is({"FIND", "COUNT"})) { params = {item}; result = integer; }
+            else if (name == "INSERT") { params = {integer, item}; changes = true; }
+            else if (name == "REMOVE") { params = {integer}; changes = true; }
+            else if (name == "SLICE") { params = {integer, integer}; result = source; }
+            else if (is({"REVERSE", "CLEAR"})) changes = true;
+            else if (name == "EXTEND") { params = {source}; changes = true; }
+            else if (name == "SORT") {
+                if (!sortable(item))
+                    fail(e.line, "SORT() does not work on " + typeName(source));
+                changes = true;
+            } else if (name == "JOIN") {
+                if (item != Type::Str) fail(e.line, "JOIN() only works on LIST(STR)");
+                params = {text};
+                result = text;
+            } else known = false;
         } else if (source.isDict()) {
-            known = name == "LEN" || name == "HAS" || name == "REMOVE";
-            changes = name == "REMOVE";
-            wanted = name == "LEN" ? 0 : 1;
+            if (name == "LEN") result = integer;
+            else if (name == "HAS") { params = {source.keyType()}; result = boolean; }
+            else if (name == "REMOVE") { params = {source.keyType()}; changes = true; }
+            else known = false;
         } else if (source == Type::Str) {
-            known = name == "LEN";
+            if (name == "LEN") result = integer;
+            else if (is({"HAS", "STARTS_WITH", "ENDS_WITH"})) { params = {text}; result = boolean; }
+            else if (is({"FIND", "COUNT"})) { params = {text}; result = integer; }
+            else if (name == "SLICE") { params = {integer, integer}; result = text; }
+            else if (name == "SPLIT") { params = {text}; result = Type::listOf(text); }
+            else if (name == "REPLACE") { params = {text, text}; result = text; }
+            else if (name == "REPEAT") { params = {integer}; result = text; }
+            else if (is({"UPPER", "LOWER", "TRIM", "REVERSE"})) result = text;
+            else known = false;
         } else {
             fail(e.line, "." + name + "() does not work on " + typeName(source));
         }
         if (!known) fail(e.line, typeName(source) + " has no method ." + name + "()");
-        if (e.args.size() - 1 != wanted)
-            fail(e.line, "." + name + "() takes " + std::to_string(wanted) + " value(s)");
+        if (e.args.size() - 1 != params.size())
+            fail(e.line, "." + name + "() takes " + std::to_string(params.size()) + " value(s)");
+        if (changes) changeable(target, "." + name + "()");
+        for (size_t i = 0; i < params.size(); ++i)
+            expectType(*e.args[i + 1], params[i], "value of " + name + "()");
+        return result;
+    }
 
-        if (changes) {  // needs somewhere to keep the change
-            const Expr* root = &target;  // a variable, or something inside one
-            while (root->kind == Expr::Kind::Index &&
-                   (root->args[0]->type.isList() || root->args[0]->type.isDict()))
-                root = root->args[0].get();
-            if (root->kind != Expr::Kind::Name)
-                fail(e.line, "." + name + "() needs a variable");
-            if (find(root->text)->constant)
-                fail(e.line, "'" + root->text + "' is constant (declared with !)");
+    void count(const Expr& e, size_t wanted) const {
+        if (e.args.size() != wanted)
+            fail(e.line, e.text + "() takes " + std::to_string(wanted) + " value(s)");
+    }
+
+    // several values that must share one type, such as MIN(a, b)
+    Type same(Expr& e, Type hint) {
+        Expr* first = e.args[0].get();
+        for (const auto& arg : e.args)
+            if (!flexible(*arg)) {
+                first = arg.get();
+                break;
+            }
+        const Type type = present(*first, hint);
+        for (const auto& arg : e.args) expectType(*arg, type, "value of " + e.text + "()");
+        return type;
+    }
+
+    // the functions of @LOAD <math> and @LOAD <random>
+    Type builtin(Expr& e, Type hint) {
+        const std::string& name = e.text;
+        hint = hint.notNull();
+        const Type floatHint = isFloating(hint) ? hint : Type(Type::Float64);
+        const auto wrong = [&](const std::string& wanted, const Type& got) {
+            fail(e.line, name + "() needs " + wanted + ", got " + typeName(got));
+        };
+        const auto numbers = [&](size_t n) {
+            count(e, n);
+            const Type type = same(e, hint);
+            if (!isNumber(type)) wrong("a number", type);
+            return type;
+        };
+        const auto floats = [&](size_t n) {
+            count(e, n);
+            const Type type = same(e, floatHint);
+            if (!isFloating(type)) wrong("FLOAT (write 2.0, not 2)", type);
+            return type;
+        };
+        const auto integers = [&](size_t n) {
+            count(e, n);
+            const Type type = same(e, hint);
+            if (!isInteger(type)) wrong("integers", type);
+            return type;
+        };
+
+        if (name == "ABS") return numbers(1);
+        if (name == "SIGN") {
+            count(e, 1);
+            const Type type = present(*e.args[0]);
+            if (!isNumber(type)) wrong("a number", type);
+            return Type::Int64;
         }
-        if (name == "LEN") return Type::Int64;
-        if (name == "POP") return source.element();
-        if (name == "PUSH") {
-            expectType(*e.args[1], source.element(), "value of PUSH()");
+        if (name == "MIN" || name == "MAX") return numbers(2);
+        if (name == "CLAMP") return numbers(3);
+        if (name == "POW") return numbers(2);
+        if (name == "GCD" || name == "LCM") return integers(2);
+        if (name == "HYPOT" || name == "ATAN2") return floats(2);
+        if (std::string(moduleOf(name)) == "math") return floats(1);
+
+        if (name == "RANDOM") return integers(2);
+        if (name == "RANDOM_FLOAT") {
+            if (e.args.empty()) return floatHint;
+            return floats(2);
+        }
+        if (name == "RANDOM_BOOL") {
+            count(e, 0);
+            return Type::Bool;
+        }
+        if (name == "CHANCE") {
+            count(e, 1);
+            expectType(*e.args[0], Type::Float64, "CHANCE() probability");
+            return Type::Bool;
+        }
+        if (name == "SEED") {
+            count(e, 1);
+            expectType(*e.args[0], Type::Int64, "SEED() value");
             return Type::Void;
         }
-        expectType(*e.args[1], source.keyType(), "DICT key");
-        return name == "HAS" ? Type::Bool : Type::Void;
+        if (name == "CHOICE") {
+            count(e, 1);
+            const Type from = present(*e.args[0]);
+            if (from == Type::Str) return Type::Char;
+            if (!from.isList()) wrong("a LIST or STR", from);
+            return from.element();
+        }
+        if (name == "SHUFFLE") {
+            count(e, 1);
+            const Type from = present(*e.args[0]);
+            if (!from.isList()) wrong("a LIST", from);
+            changeable(*e.args[0], "SHUFFLE()");
+            return Type::Void;
+        }
+        count(e, 2);  // SAMPLE(list, n)
+        const Type from = present(*e.args[0]);
+        if (!from.isList()) wrong("a LIST", from);
+        expectType(*e.args[1], Type::Int64, "SAMPLE() size");
+        return from;
     }
 
     static Type integer(const Expr& e, Type hint, bool negative) {
@@ -592,7 +813,7 @@ private:
         // numbers and empty [] or {} take their type from the other side
         const bool empty = (a.kind == Expr::Kind::List || a.kind == Expr::Kind::Dict) &&
                            a.args.empty();
-        if ((untyped(a) && !untyped(b)) || empty) {
+        if ((flexible(a) && !flexible(b)) || empty) {
             right = present(b, hint);
             left = present(a, right);
         } else {
@@ -633,7 +854,7 @@ private:
         return Type::Bool;
     }
 
-    Type call(Expr& e) {
+    Type call(Expr& e, Type hint) {
         const Type target = typeFromName(e.text);
         if (target == Type::Str) {  // STR(x)
             if (e.args.size() != 1) fail(e.line, "STR() takes 1 value");
@@ -651,7 +872,7 @@ private:
         if (isNumber(target)) {  // INT8(x), INT("42"), INT('a')
             if (e.args.size() != 1) fail(e.line, e.text + "() takes 1 value");
             const Type from = present(*e.args[0], target);
-            const bool code = from == Type::Char && isInteger(target);
+            const bool code = (from == Type::Char || from.isEnum()) && isInteger(target);
             if (!isNumber(from) && from != Type::Str && !code)
                 fail(e.line, e.text + "() cannot convert " + typeName(from));
             return target;
@@ -672,7 +893,14 @@ private:
         }
 
         const auto it = tasks.find(e.text);
-        if (it == tasks.end()) fail(e.line, "CUE '" + e.text + "' is not defined");
+        if (it == tasks.end()) {
+            if (const char* module = moduleOf(e.text)) {
+                if (!loaded(module))
+                    fail(e.line, e.text + "() needs @LOAD <" + module + "> at the start of the file");
+                return builtin(e, hint);
+            }
+            fail(e.line, "CUE '" + e.text + "' is not defined");
+        }
         const Task& task = *it->second;
         if (e.args.size() != task.params.size())
             fail(e.line, "CUE '" + e.text + "' takes " +

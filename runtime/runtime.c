@@ -114,6 +114,34 @@ void axms_uncaught(void) {
     exit(1);
 }
 
+/* ---------- ENUM ---------- */
+/* 'type' is E followed by the names, separated by commas */
+static const char* enum_name(const char* type, int value, size_t* length) {
+    const char* name = type + 1;
+    while (value-- > 0) name = strchr(name, ',') + 1;
+    *length = strcspn(name, ",");
+    return name;
+}
+
+void axms_enum(int value, const char* type) {
+    size_t length;
+    const char* name = enum_name(type, value, &length);
+    fwrite(name, 1, length, stdout);
+}
+
+static char* copy_part(const char* text, size_t length) {
+    char* result = checked(malloc(length + 1));
+    memcpy(result, text, length);
+    result[length] = '\0';
+    return result;
+}
+
+char* axms_enum_text(int value, const char* type) {
+    size_t length;
+    const char* name = enum_name(type, value, &length);
+    return copy_part(name, length);
+}
+
 /* ---------- STR ---------- */
 void axms_str_free(char* text) { free(text); }
 
@@ -250,7 +278,7 @@ static size_t size_of(const char* type) {
         case '?': return 2 * size_of(type + 1);
         case '1': case 'B': case 'b': case 'c': return 1;
         case '2': case 'H': return 2;
-        case '4': case 'I': case 'f': return 4;
+        case '4': case 'I': case 'f': case 'E': return 4;
         default: return 8;
     }
 }
@@ -587,6 +615,12 @@ static void write_value(Text* out, const void* data, const char* type) {
         case 'd': format_real(text, sizeof text, *(const double*)data, 0); break;
         case 'b': add(out, *(const uint8_t*)data & 1 ? "TRUE" : "FALSE"); return;
         case 'c': snprintf(text, sizeof text, "'%c'", *(const char*)data); break;
+        case 'E': {
+            char* name = axms_enum_text(*(const int*)data, type);
+            add(out, name);
+            free(name);
+            return;
+        }
         default: break;
     }
     add(out, text);
@@ -603,4 +637,426 @@ void axms_print(const void* value, const char* type) {
     char* text = axms_to_text(value, type);
     fputs(text, stdout);
     free(text);
+}
+
+/* ---------- STR methods ---------- */
+/* positions and lengths count bytes, like LEN() */
+int axms_str_has(const char* text, const char* part) { return strstr(text, part) != NULL; }
+
+long long axms_str_find(const char* text, const char* part) {
+    const char* found = strstr(text, part);
+    return found ? (long long)(found - text) : -1;
+}
+
+long long axms_str_count(const char* text, const char* part, int line) {
+    const size_t size = strlen(part);
+    if (!size) {
+        axms_fail(line, "COUNT() needs a non-empty STR");
+        return 0;
+    }
+    long long count = 0;
+    for (const char* at = text; (at = strstr(at, part)) != NULL; at += size) ++count;
+    return count;
+}
+
+int axms_str_starts_with(const char* text, const char* part) {
+    return strncmp(text, part, strlen(part)) == 0;
+}
+
+int axms_str_ends_with(const char* text, const char* part) {
+    const size_t size = strlen(text), end = strlen(part);
+    return end <= size && memcmp(text + size - end, part, end) == 0;
+}
+
+char* axms_str_slice(const char* text, long long start, long long end, int line) {
+    if (start < 0 || end < start || end > axms_str_length(text)) {
+        axms_fail(line, "SLICE() range is out of bounds");
+        return NULL;
+    }
+    return copy_part(text + start, (size_t)(end - start));
+}
+
+static void push_text(AxList* list, const char* text, size_t length) {
+    char* copy = copy_part(text, length);
+    memcpy(axms_list_push(list), &copy, sizeof copy);
+}
+
+AxList* axms_str_split(const char* text, const char* separator, int line) {
+    const size_t size = strlen(separator);
+    if (!size) {
+        axms_fail(line, "SPLIT() needs a non-empty separator");
+        return NULL;
+    }
+    AxList* list = axms_list_new("s", 0);
+    const char* at;
+    while ((at = strstr(text, separator)) != NULL) {
+        push_text(list, text, (size_t)(at - text));
+        text = at + size;
+    }
+    push_text(list, text, strlen(text));
+    return list;
+}
+
+char* axms_str_replace(const char* text, const char* old, const char* replacement, int line) {
+    const size_t size = strlen(old);
+    if (!size) {
+        axms_fail(line, "REPLACE() needs a non-empty STR to look for");
+        return NULL;
+    }
+    Text out = {NULL, 0, 0};
+    add(&out, "");
+    const char* at;
+    while ((at = strstr(text, old)) != NULL) {
+        char* before = copy_part(text, (size_t)(at - text));
+        add(&out, before);
+        free(before);
+        add(&out, replacement);
+        text = at + size;
+    }
+    add(&out, text);
+    return out.text;
+}
+
+char* axms_str_repeat(const char* text, long long times, int line) {
+    const size_t size = strlen(text);
+    if (times < 0) {
+        axms_fail(line, "REPEAT() count cannot be negative");
+        return NULL;
+    }
+    if (size && (unsigned long long)times > (SIZE_MAX - 1) / size) {
+        axms_fail(line, "REPEAT() result is too large");
+        return NULL;
+    }
+    char* result = checked(malloc(size * (size_t)times + 1));
+    for (long long i = 0; size && i < times; ++i) memcpy(result + (size_t)i * size, text, size);
+    result[size * (size_t)times] = '\0';
+    return result;
+}
+
+static char* change_case(const char* text, char from, char to) {
+    char* result = axms_str_copy(text);
+    for (char* c = result; *c; ++c)
+        if (*c >= from && *c <= from + 25) *c = (char)(*c - from + to);
+    return result;
+}
+
+char* axms_str_upper(const char* text) { return change_case(text, 'a', 'A'); }
+char* axms_str_lower(const char* text) { return change_case(text, 'A', 'a'); }
+
+char* axms_str_trim(const char* text) {
+    const char* blanks = " \t\r\n";
+    text += strspn(text, blanks);
+    size_t length = strlen(text);
+    while (length && strchr(blanks, text[length - 1])) --length;
+    return copy_part(text, length);
+}
+
+/* by character, so UTF-8 text stays valid */
+char* axms_str_reverse(const char* text) {
+    size_t end = strlen(text), out = 0;
+    char* result = checked(malloc(end + 1));
+    while (end) {
+        size_t start = end - 1;
+        while (start && ((unsigned char)text[start] & 0xC0) == 0x80) --start;
+        memcpy(result + out, text + start, end - start);
+        out += end - start;
+        end = start;
+    }
+    result[out] = '\0';
+    return result;
+}
+
+/* ---------- LIST methods ---------- */
+static char* item_at(const AxList* list, long long index) {
+    return list->items + index * list->size;
+}
+
+long long axms_list_find(const AxList* list, const void* needle) {
+    for (long long i = 0; i < list->length; ++i)
+        if (equal_values(item_at(list, i), needle, list->type)) return i;
+    return -1;
+}
+
+long long axms_list_count(const AxList* list, const void* needle) {
+    long long count = 0;
+    for (long long i = 0; i < list->length; ++i)
+        count += equal_values(item_at(list, i), needle, list->type) != 0;
+    return count;
+}
+
+/* makes room at 'index' and returns where the new item goes */
+void* axms_list_insert(AxList* list, long long index, int line) {
+    if (index < 0 || index > list->length) {
+        axms_fail(line, "List index out of range");
+        return NULL;
+    }
+    axms_list_push(list);
+    memmove(item_at(list, index + 1), item_at(list, index),
+            (size_t)((list->length - 1 - index) * list->size));
+    return item_at(list, index);
+}
+
+void axms_list_remove(AxList* list, long long index, int line) {
+    if (!axms_list_at(list, index, line)) return;
+    drop_value(item_at(list, index), list->type);
+    memmove(item_at(list, index), item_at(list, index + 1),
+            (size_t)((list->length - 1 - index) * list->size));
+    --list->length;
+}
+
+AxList* axms_list_slice(const AxList* from, long long start, long long end, int line) {
+    if (start < 0 || end < start || end > from->length) {
+        axms_fail(line, "SLICE() range is out of bounds");
+        return NULL;
+    }
+    AxList* list = axms_list_new(from->type, end - start);
+    memcpy(list->items, item_at(from, start), (size_t)((end - start) * from->size));
+    for (long long i = 0; i < list->length; ++i) own_value(item_at(list, i), list->type);
+    return list;
+}
+
+void axms_list_extend(AxList* list, const AxList* from) {
+    AxList* copy = axms_list_copy(from); /* 'from' may be 'list' itself */
+    for (long long i = 0; i < copy->length; ++i)
+        memcpy(axms_list_push(list), item_at(copy, i), (size_t)copy->size);
+    copy->length = 0; /* the items now belong to 'list' */
+    axms_list_free(copy);
+}
+
+void axms_list_clear(AxList* list) {
+    for (long long i = 0; i < list->length; ++i) drop_value(item_at(list, i), list->type);
+    list->length = 0;
+}
+
+static void swap_items(AxList* list, long long a, long long b) {
+    char temporary[32];
+    char* buffer = (size_t)list->size <= sizeof temporary ? temporary
+                                                          : checked(malloc((size_t)list->size));
+    memcpy(buffer, item_at(list, a), (size_t)list->size);
+    memmove(item_at(list, a), item_at(list, b), (size_t)list->size);
+    memcpy(item_at(list, b), buffer, (size_t)list->size);
+    if (buffer != temporary) free(buffer);
+}
+
+void axms_list_reverse(AxList* list) {
+    for (long long i = 0, j = list->length - 1; i < j; ++i, --j) swap_items(list, i, j);
+}
+
+#define ORDER(T) \
+    { const T x = *(const T*)a, y = *(const T*)b; return (x > y) - (x < y); }
+
+static const char* sort_type; /* qsort passes no context */
+
+static int compare_items(const void* a, const void* b) {
+    switch (*sort_type) {
+        case '1': ORDER(int8_t)
+        case '2': ORDER(int16_t)
+        case '4': case 'E': ORDER(int32_t)
+        case '8': ORDER(int64_t)
+        case 'B': case 'b': case 'c': ORDER(uint8_t)
+        case 'H': ORDER(uint16_t)
+        case 'I': ORDER(uint32_t)
+        case 'Q': ORDER(uint64_t)
+        case 'f': ORDER(float)
+        case 'd': ORDER(double)
+        default: return strcmp(*(char* const*)a, *(char* const*)b);
+    }
+}
+
+void axms_list_sort(AxList* list) {
+    sort_type = list->type;
+    qsort(list->items, (size_t)list->length, (size_t)list->size, compare_items);
+}
+
+char* axms_list_join(const AxList* list, const char* separator) {
+    Text out = {NULL, 0, 0};
+    add(&out, "");
+    for (long long i = 0; i < list->length; ++i) {
+        if (i) add(&out, separator);
+        add(&out, *(char* const*)item_at(list, i));
+    }
+    return out.text;
+}
+
+/* ---------- @LOAD <random> ---------- */
+static uint64_t random_state;
+static int seeded;
+
+void axms_seed(long long seed) {
+    random_state = (uint64_t)seed;
+    seeded = 1;
+}
+
+/* splitmix64 */
+static uint64_t next_random(void) {
+    if (!seeded) {
+        struct timespec now;
+        clock_gettime(CLOCK_REALTIME, &now);
+        axms_seed((long long)((uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec) ^
+                  (long long)(uintptr_t)&random_state);
+    }
+    uint64_t x = (random_state += 0x9E3779B97F4A7C15u);
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9u;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBu;
+    return x ^ (x >> 31);
+}
+
+/* 0 to count-1 with equal chances; count 0 means the full 64 bits */
+static uint64_t below(uint64_t count) {
+    if (!count) return next_random();
+    const uint64_t skip = (0 - count) % count;
+    uint64_t x;
+    do x = next_random();
+    while (x < skip);
+    return x % count;
+}
+
+long long axms_random(long long low, long long high, int is_signed, int line) {
+    if (is_signed ? low > high : (uint64_t)low > (uint64_t)high) {
+        axms_fail(line, "RANDOM() low is above high");
+        return 0;
+    }
+    return (long long)((uint64_t)low + below((uint64_t)high - (uint64_t)low + 1));
+}
+
+double axms_random_float(void) { return (double)(next_random() >> 11) * 0x1.0p-53; }
+
+double axms_random_range(double low, double high, int line) {
+    if (!(low <= high)) {
+        axms_fail(line, "RANDOM_FLOAT() low is above high");
+        return 0;
+    }
+    return low + axms_random_float() * (high - low);
+}
+
+int axms_random_bool(void) { return (int)(next_random() >> 63); }
+int axms_chance(double probability) { return axms_random_float() < probability; }
+
+void* axms_list_choice(AxList* list, int line) {
+    if (!list->length) {
+        axms_fail(line, "CHOICE() from an empty list");
+        return NULL;
+    }
+    return item_at(list, (long long)below((uint64_t)list->length));
+}
+
+char axms_str_choice(const char* text, int line) {
+    const long long length = axms_str_length(text);
+    if (!length) {
+        axms_fail(line, "CHOICE() from an empty STR");
+        return 0;
+    }
+    return axms_str_at(text, (long long)below((uint64_t)length), line);
+}
+
+void axms_list_shuffle(AxList* list) {
+    for (long long i = list->length - 1; i > 0; --i)
+        swap_items(list, i, (long long)below((uint64_t)i + 1));
+}
+
+/* 'count' different positions, in random order */
+AxList* axms_list_sample(const AxList* from, long long count, int line) {
+    if (count < 0 || count > from->length) {
+        axms_fail(line, "SAMPLE() size is out of range");
+        return NULL;
+    }
+    AxList* list = axms_list_copy(from);
+    for (long long i = 0; i < count; ++i)
+        swap_items(list, i, i + (long long)below((uint64_t)(list->length - i)));
+    for (long long i = count; i < list->length; ++i) drop_value(item_at(list, i), list->type);
+    list->length = count;
+    return list;
+}
+
+/* ---------- @LOAD <math> ---------- */
+static double domain(int good, double result, int line, const char* message) {
+    if (good) return result;
+    axms_fail(line, message);
+    return 0;
+}
+
+double axms_math_sqrt(double x, int line) {
+    return domain(x >= 0, sqrt(x), line, "SQRT() of a negative number");
+}
+double axms_math_asin(double x, int line) {
+    return domain(x >= -1 && x <= 1, asin(x), line, "ASIN() needs -1.0 to 1.0");
+}
+double axms_math_acos(double x, int line) {
+    return domain(x >= -1 && x <= 1, acos(x), line, "ACOS() needs -1.0 to 1.0");
+}
+double axms_math_log(double x, int line) {
+    return domain(x > 0, log(x), line, "LOG() needs a positive number");
+}
+double axms_math_log2(double x, int line) {
+    return domain(x > 0, log2(x), line, "LOG2() needs a positive number");
+}
+double axms_math_log10(double x, int line) {
+    return domain(x > 0, log10(x), line, "LOG10() needs a positive number");
+}
+double axms_math_cbrt(double x) { return cbrt(x); }
+double axms_math_hypot(double x, double y) { return hypot(x, y); }
+double axms_math_floor(double x) { return floor(x); }
+double axms_math_ceil(double x) { return ceil(x); }
+double axms_math_round(double x) { return round(x); }
+double axms_math_trunc(double x) { return trunc(x); }
+double axms_math_sin(double x) { return sin(x); }
+double axms_math_cos(double x) { return cos(x); }
+double axms_math_tan(double x) { return tan(x); }
+double axms_math_atan(double x) { return atan(x); }
+double axms_math_atan2(double y, double x) { return atan2(y, x); }
+double axms_math_exp(double x) { return exp(x); }
+double axms_math_pow(double x, double y) { return pow(x, y); }
+
+/* integers arrive widened to 64 bits; 'largest' is the limit of their type */
+static uint64_t magnitude(long long value, int is_signed) {
+    return is_signed && value < 0 ? 0 - (uint64_t)value : (uint64_t)value;
+}
+
+static uint64_t gcd(uint64_t a, uint64_t b) {
+    while (b) {
+        const uint64_t rest = a % b;
+        a = b;
+        b = rest;
+    }
+    return a;
+}
+
+static long long fitted(uint64_t result, int too_big, uint64_t largest, int line,
+                        const char* message) {
+    if (!too_big && result <= largest) return (long long)result;
+    axms_fail(line, message);
+    return 0;
+}
+
+long long axms_gcd(long long a, long long b, uint64_t largest, int is_signed, int line) {
+    return fitted(gcd(magnitude(a, is_signed), magnitude(b, is_signed)), 0, largest, line,
+                  "GCD() overflow");
+}
+
+long long axms_lcm(long long a, long long b, uint64_t largest, int is_signed, int line) {
+    const uint64_t x = magnitude(a, is_signed), y = magnitude(b, is_signed);
+    if (!x || !y) return 0;
+    uint64_t result = 0;
+    const int too_big = __builtin_mul_overflow(x / gcd(x, y), y, &result);
+    return fitted(result, too_big, largest, line, "LCM() overflow");
+}
+
+long long axms_pow_int(long long base, long long exponent, uint64_t largest, int is_signed,
+                       int line) {
+    if (is_signed && exponent < 0) {
+        axms_fail(line, "POW() of integers needs an exponent of 0 or more");
+        return 0;
+    }
+    const int negative = is_signed && base < 0 && (exponent & 1);
+    uint64_t factor = magnitude(base, is_signed), result = 1;
+    int too_big = 0;
+    for (uint64_t left = (uint64_t)exponent; left && !too_big;) {
+        if (left & 1) too_big |= __builtin_mul_overflow(result, factor, &result);
+        left >>= 1;
+        if (left) too_big |= __builtin_mul_overflow(factor, factor, &factor);
+    }
+    /* the smallest signed value is one further from 0 than the largest */
+    const long long value =
+        fitted(result, too_big, largest + (negative ? 1 : 0), line, "POW() overflow");
+    return negative ? (long long)(0 - (uint64_t)value) : value;
 }

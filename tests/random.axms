@@ -1,0 +1,29 @@
+// @LOAD <random>: results change every run, so only ranges are checked
+@LOAD <random>
+
+BOOL ok = TRUE;
+FOR (i IN 1000) {
+    INT n = RANDOM(1, 6);
+    FLOAT f = RANDOM_FLOAT();
+    FLOAT g = RANDOM_FLOAT(5.0, 6.0);
+    ok = ok AND n >= 1 AND n <= 6 AND f >= 0.0 AND f < 1.0 AND g >= 5.0 AND g < 6.0;
+}
+SAY("in range:", ok);
+
+LIST(STR) names = ["a", "b", "c", "d"];
+SAY(names.HAS(CHOICE(names)), "xyz".HAS(STR(CHOICE("xyz"))));
+
+LIST(STR) some = SAMPLE(names, 2);
+SAY(some.LEN(), some[0] != some[1], names.LEN());
+
+SHUFFLE(names);
+names.SORT();
+SAY(names);
+
+SEED(7);
+INT first = RANDOM(0, 1000000);
+SEED(7);
+SAY("same seed, same number:", first == RANDOM(0, 1000000));
+SAY(CHANCE(0.0), CHANCE(1.0));
+BOOL coin = RANDOM_BOOL();
+SAY(coin OR NOT coin);

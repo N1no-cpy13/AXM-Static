@@ -1,6 +1,8 @@
 // src/parser.cpp  -  recursive descent parser
 #include "parser.hpp"
 
+#include <unordered_map>
+
 #include "lexer.hpp"
 
 namespace {
@@ -15,14 +17,26 @@ ExprPtr makeExpr(Expr::Kind kind, const std::string& text, int line) {
 
 bool isTypeToken(TokenKind k) { return k == TokenKind::TypeName; }
 
+using Enums = std::unordered_map<std::string, std::shared_ptr<const EnumInfo>>;
+
 class Parser {
 public:
-    explicit Parser(const std::vector<Token>& tokens_) : tokens(tokens_) {}
+    Parser(const std::vector<Token>& tokens_, const Enums& enums_)
+        : tokens(tokens_), enums(enums_) {}
 
     Program program() {
         Program result;
+        while (check(TokenKind::KwLoad)) {
+            const std::string name = cur().text;
+            if (name != "math" && name != "random")
+                fail("unknown module <" + name + ">, there are <math> and <random>");
+            if (!result.loads.insert(name).second) fail("<" + name + "> is loaded twice");
+            advance();
+        }
         while (!check(TokenKind::EndOfFile)) {
-            if (check(TokenKind::KwCue))
+            if (check(TokenKind::KwEnum))
+                result.enums.push_back(skipEnum());
+            else if (check(TokenKind::KwCue))
                 result.tasks.push_back(task());
             else
                 result.statements.push_back(statement());
@@ -39,7 +53,20 @@ public:
 
 private:
     const std::vector<Token>& tokens;
+    const Enums& enums;
     size_t pos = 0;
+
+    // the names were collected before parsing, so only step over the definition
+    std::shared_ptr<const EnumInfo> skipEnum() {
+        advance();  // ENUM
+        const auto info = enums.at(cur().text);
+        while (!match(TokenKind::RBrace)) advance();
+        return info;
+    }
+
+    bool atEnumName() const {
+        return check(TokenKind::Identifier) && enums.count(cur().text) > 0;
+    }
 
     const Token& cur() const { return tokens[pos]; }
     const Token& next() const {
@@ -94,6 +121,7 @@ private:
     }
 
     Type scalarType() {
+        if (atEnumName()) return Type::enumOf(enums.at(advance().text));
         if (!check(TokenKind::TypeName))
             fail("expected a type (INT, FLOAT, BOOL, STR, ...), found " + found());
         return typeFromName(advance().text);
@@ -198,6 +226,10 @@ private:
                 fail(found() + " is only allowed inside SWITCH");
             case TokenKind::KwCue:
                 fail("CUE is only allowed at the top level");
+            case TokenKind::KwEnum:
+                fail("ENUM is only allowed at the top level");
+            case TokenKind::KwLoad:
+                fail("@LOAD is only allowed at the start of the file");
             default:
                 break;
         }
@@ -210,7 +242,11 @@ private:
             fail("TASK was renamed to CUE");
 
         // INT x = 5, INT! x = 5, LIST(INT) x = []   (but INT(x) is a conversion)
-        if (check(TokenKind::KwList) || check(TokenKind::KwDict) ||
+        const bool enumDecl =
+            atEnumName() && (next().kind == TokenKind::Identifier ||
+                             next().kind == TokenKind::Bang ||
+                             next().kind == TokenKind::Question);
+        if (enumDecl || check(TokenKind::KwList) || check(TokenKind::KwDict) ||
             (isTypeToken(cur().kind) && next().kind != TokenKind::LParen)) {
             auto s = make(Stmt::Kind::VarDecl, line);
             s->type = type();
@@ -359,7 +395,7 @@ private:
         try {
             std::vector<Token> inner = lex(code.substr(first));
             for (Token& t : inner) t.line = line;
-            return Parser(inner).wholeExpression();
+            return Parser(inner, enums).wholeExpression();
         } catch (const CompileError& error) {
             throw CompileError(line, error.what());
         }
@@ -573,6 +609,20 @@ private:
             fail("expected a value, found " + found());
         advance();
 
+        const auto found = enums.find(t.text);
+        if (found != enums.end() && match(TokenKind::Dot)) {  // Color.RED
+            const std::string member =
+                expect(TokenKind::Identifier, "a value of " + t.text).text;
+            const auto& members = found->second->members;
+            for (size_t i = 0; i < members.size(); ++i)
+                if (members[i] == member) {
+                    auto value = makeExpr(Expr::Kind::Enum, std::to_string(i), t.line);
+                    value->type = Type::enumOf(found->second);
+                    return value;
+                }
+            throw CompileError(t.line, "ENUM " + t.text + " has no value " + member);
+        }
+
         if (!check(TokenKind::LParen)) {
             if (isTypeToken(t.kind)) fail("expected '(' after " + t.text);
             return makeExpr(Expr::Kind::Name, t.text, t.line);
@@ -585,8 +635,42 @@ private:
     }
 };
 
+// every ENUM is known before parsing, so it can be used above its definition
+Enums collectEnums(const std::vector<Token>& tokens) {
+    Enums enums;
+    size_t i = 0;
+    const auto expect = [&](TokenKind kind, const char* what) -> const Token& {
+        if (tokens[i].kind != kind)
+            throw CompileError(tokens[i].line, std::string("expected ") + what);
+        return tokens[i++];
+    };
+    while (i < tokens.size()) {
+        if (tokens[i].kind != TokenKind::KwEnum) {
+            ++i;
+            continue;
+        }
+        auto info = std::make_shared<EnumInfo>();
+        info->line = tokens[i++].line;
+        info->name = expect(TokenKind::Identifier, "a name after ENUM").text;
+        expect(TokenKind::LBrace, "'{' after the ENUM name");
+        do {
+            if (tokens[i].kind == TokenKind::RBrace && !info->members.empty()) break;
+            const Token& member = expect(TokenKind::Identifier, "a name inside ENUM { }");
+            for (const auto& other : info->members)
+                if (other == member.text)
+                    throw CompileError(member.line, member.text + " is listed twice");
+            info->members.push_back(member.text);
+        } while (tokens[i].kind == TokenKind::Comma && ++i);
+        expect(TokenKind::RBrace, "',' or '}' in ENUM");
+        if (!enums.emplace(info->name, info).second)
+            throw CompileError(info->line, "ENUM " + info->name + " is defined twice");
+    }
+    return enums;
+}
+
 }  // namespace
 
 Program parse(const std::vector<Token>& tokens) {
-    return Parser(tokens).program();
+    const Enums enums = collectEnums(tokens);
+    return Parser(tokens, enums).program();
 }
