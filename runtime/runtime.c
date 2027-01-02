@@ -9,10 +9,8 @@
 #include <sys/resource.h>
 #include <time.h>
 
-#include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <utime.h>
 
 void axms_fail(int line, const char* message);
 
@@ -37,7 +35,7 @@ static int same(const char* text, double value, int single) {
 
 static void format_real(char* text, size_t size_of_text, double value, int single) {
     if (isnan(value) || isinf(value)) {
-        snprintf(text, size_of_text, "%g", value);
+        snprintf(text, size_of_text, "%s", isnan(value) ? "NAN" : value > 0 ? "INF" : "-INF");
         return;
     }
     const double size = fabs(value);
@@ -227,6 +225,19 @@ char* axms_str_from_float(double value) {
     return axms_str_copy(text);
 }
 
+/* STR(x, n): exactly n digits after the point */
+char* axms_str_format(double value, long long digits, int line) {
+    if (digits < 0 || digits > 100) {
+        axms_fail(line, "STR() digits must be from 0 to 100");
+        return NULL;
+    }
+    if (isnan(value) || isinf(value))
+        return axms_str_copy(isnan(value) ? "NAN" : value > 0 ? "INF" : "-INF");
+    char text[512];
+    snprintf(text, sizeof text, "%.*f", (int)digits, value);
+    return axms_str_copy(text);
+}
+
 char* axms_str_from_float32(double value) {
     char text[64];
     format_real(text, sizeof text, value, 1);
@@ -268,6 +279,9 @@ unsigned long long axms_str_to_uint(const char* text, int line) {
 double axms_str_to_float(const char* text, int line) {
     char* end = NULL;
     double value = 0;
+    if (!strcmp(text, "NAN")) return NAN;
+    if (!strcmp(text, "INF")) return INFINITY;
+    if (!strcmp(text, "-INF")) return -INFINITY;
     if (*text && !text[strspn(text, "0123456789+-.eE")]) value = strtod(text, &end);
     if (!end || *end) {
         axms_fail(line, "STR is not a valid number");
@@ -710,6 +724,10 @@ char* axms_str_slice(const char* text, long long start, long long end, int line)
         axms_fail(line, "SLICE() range is out of bounds");
         return NULL;
     }
+    if ((text[start] & 0xC0) == 0x80 || (text[end] & 0xC0) == 0x80) {
+        axms_fail(line, "SLICE() would cut a character in half");
+        return NULL;
+    }
     return copy_part(text + start, (size_t)(end - start));
 }
 
@@ -879,6 +897,12 @@ void axms_list_reverse(AxList* list) {
     for (long long i = 0, j = list->length - 1; i < j; ++i, --j) swap_items(list, i, j);
 }
 
+/* NAN counts as larger than every number and equal to itself */
+#define ORDER_REAL(T) \
+    { const T x = *(const T*)a, y = *(const T*)b; \
+      if (isnan(x) || isnan(y)) return !!isnan(x) - !!isnan(y); \
+      return (x > y) - (x < y); }
+
 #define ORDER(T) \
     { const T x = *(const T*)a, y = *(const T*)b; return (x > y) - (x < y); }
 
@@ -894,8 +918,8 @@ static int compare_items(const void* a, const void* b) {
         case 'H': ORDER(uint16_t)
         case 'I': ORDER(uint32_t)
         case 'Q': ORDER(uint64_t)
-        case 'f': ORDER(float)
-        case 'd': ORDER(double)
+        case 'f': ORDER_REAL(float)
+        case 'd': ORDER_REAL(double)
         default: return strcmp(*(char* const*)a, *(char* const*)b);
     }
 }
@@ -903,6 +927,46 @@ static int compare_items(const void* a, const void* b) {
 void axms_list_sort(AxList* list) {
     sort_type = list->type;
     qsort(list->items, (size_t)list->length, (size_t)list->size, compare_items);
+}
+
+/* a stable merge sort; after an error in the CUE nothing more is compared */
+typedef int (*Before)(const void*, const void*);
+
+static void merge_sort(char* items, char* spare, long long length, size_t size, Before before) {
+    if (length < 2) return;
+    const long long half = length / 2;
+    merge_sort(items, spare, half, size, before);
+    merge_sort(items + half * (long long)size, spare, length - half, size, before);
+    memcpy(spare, items, (size_t)half * size);
+    long long left = 0, right = half, at = 0;
+    while (left < half && right < length) {
+        char* second = items + right * (long long)size;
+        char* first = spare + left * (long long)size;
+        if (!axms_error_flag && before(second, first)) {
+            memmove(items + at * (long long)size, second, size);
+            ++right;
+        } else {
+            memcpy(items + at * (long long)size, first, size);
+            ++left;
+        }
+        ++at;
+    }
+    memcpy(items + at * (long long)size, spare + left * (long long)size,
+           (size_t)(half - left) * size);
+}
+
+void axms_list_sort_by(AxList* list, Before before) {
+    char* spare = checked(malloc((size_t)(list->length / 2 + 1) * (size_t)list->size));
+    merge_sort(list->items, spare, list->length, (size_t)list->size, before);
+    free(spare);
+}
+
+/* 'list' takes over the items of 'from', which is freed with the old ones */
+void axms_list_replace(AxList* list, AxList* from) {
+    const AxList old = *list;
+    *list = *from;
+    *from = old;
+    axms_list_free(from);
 }
 
 char* axms_list_join(const AxList* list, const char* separator) {
@@ -1098,394 +1162,11 @@ long long axms_pow_int(long long base, long long exponent, uint64_t largest, int
     return negative ? (long long)(0 - (uint64_t)value) : value;
 }
 
-/* ---------- @LOAD <file> ---------- */
-static void file_fail(int line, const char* what, const char* path, const char* why) {
-    Text out = {NULL, 0, 0};
-    add(&out, "cannot ");
-    add(&out, what);
-    add(&out, " '");
-    add(&out, path);
-    add(&out, "': ");
-    add(&out, why);
-    axms_fail(line, out.text);
-    free(out.text);
-}
-
-/* the system's reason; read errno before anything can change it */
-static void system_fail(int line, const char* what, const char* path) {
-    file_fail(line, what, path, strerror(errno));
-}
-
-/* the whole content of a regular file, with '*size' bytes plus a final 0 */
-static char* slurp(const char* path, size_t* size, int line) {
-    struct stat info;
-    if (stat(path, &info) != 0) {
-        system_fail(line, "read", path);
-        return NULL;
-    }
-    if (!S_ISREG(info.st_mode)) {
-        file_fail(line, "read", path, "not a regular file");
-        return NULL;
-    }
-    FILE* file = fopen(path, "rb");
-    if (!file) {
-        system_fail(line, "read", path);
-        return NULL;
-    }
-    size_t length = 0, capacity = 4096, got;
-    char* data = checked(malloc(capacity));
-    while ((got = fread(data + length, 1, capacity - length - 1, file)) > 0) {
-        length += got;
-        if (length + 1 == capacity) data = checked(realloc(data, capacity *= 2));
-    }
-    if (ferror(file)) {
-        system_fail(line, "read", path);
-        fclose(file);
-        free(data);
-        return NULL;
-    }
-    fclose(file);
-    data[length] = '\0';
-    *size = length;
-    return data;
-}
-
-char* axms_file_read(const char* path, int line) {
-    size_t size;
-    char* data = slurp(path, &size, line);
-    if (data && strlen(data) != size) {
-        free(data);
-        file_fail(line, "read", path, "it holds a zero byte, so it is not a text file");
-        return NULL;
-    }
-    return data;
-}
-
-/* lines end with \n or \r\n; a final line break adds no empty line */
-AxList* axms_file_read_lines(const char* path, int line) {
-    char* data = axms_file_read(path, line);
-    if (!data) return NULL;
-    AxList* list = axms_list_new("s", 0);
-    for (const char* at = data; *at;) {
-        const size_t length = strcspn(at, "\n");
-        const int windows = length && at[length - 1] == '\r';
-        push_text(list, at, length - (size_t)windows);
-        at += length + (at[length] == '\n');
-    }
-    free(data);
+/* the command line without the program name, for CUE main */
+AxList* axms_args(int argc, char** argv) {
+    AxList* list = axms_list_new("s", argc > 0 ? argc - 1 : 0);
+    for (int i = 1; i < argc; ++i) *(char**)item_at(list, i - 1) = axms_str_copy(argv[i]);
     return list;
-}
-
-char* axms_file_read_line(const char* path, long long index, int line) {
-    AxList* list = axms_file_read_lines(path, line);
-    if (!list) return NULL;
-    char* result = NULL;
-    if (index < 0 || index >= list->length)
-        file_fail(line, "read", path, "there is no line at that position");
-    else
-        result = axms_str_copy(*(char**)item_at(list, index));
-    axms_list_free(list);
-    return result;
-}
-
-long long axms_file_count_lines(const char* path, int line) {
-    AxList* list = axms_file_read_lines(path, line);
-    if (!list) return 0;
-    const long long count = list->length;
-    axms_list_free(list);
-    return count;
-}
-
-int axms_file_file_has(const char* path, const char* part, int line) {
-    char* data = axms_file_read(path, line);
-    const int found = data && strstr(data, part) != NULL;
-    free(data);
-    return found;
-}
-
-static void put(const char* path, const char* mode, const char* text, const char* end,
-                int line) {
-    FILE* file = fopen(path, mode);
-    if (!file) {
-        system_fail(line, "write", path);
-        return;
-    }
-    const int bad = fputs(text, file) == EOF || fputs(end, file) == EOF;
-    if (fclose(file) != 0 || bad) system_fail(line, "write", path);
-}
-
-void axms_file_write(const char* path, const char* text, int line) {
-    put(path, "wb", text, "", line);
-}
-void axms_file_append(const char* path, const char* text, int line) {
-    put(path, "ab", text, "", line);
-}
-void axms_file_append_line(const char* path, const char* text, int line) {
-    put(path, "ab", text, "\n", line);
-}
-
-void axms_file_write_lines(const char* path, const AxList* lines, int line) {
-    FILE* file = fopen(path, "wb");
-    if (!file) {
-        system_fail(line, "write", path);
-        return;
-    }
-    int bad = 0;
-    for (long long i = 0; i < lines->length; ++i)
-        bad |= fputs(*(char* const*)item_at(lines, i), file) == EOF || fputc('\n', file) == EOF;
-    if (fclose(file) != 0 || bad) system_fail(line, "write", path);
-}
-
-/* returns how many were replaced; the file is only written when there are some */
-long long axms_file_replace_in_file(const char* path, const char* old, const char* replacement,
-                                    int line) {
-    if (!*old) {
-        file_fail(line, "replace in", path, "the STR to look for is empty");
-        return 0;
-    }
-    char* data = axms_file_read(path, line);
-    if (!data) return 0;
-    const long long count = axms_str_count(data, old, line);
-    if (count) {
-        char* changed = axms_str_replace(data, old, replacement, line);
-        put(path, "wb", changed, "", line);
-        free(changed);
-    }
-    free(data);
-    return count;
-}
-
-int axms_file_exists(const char* path, int line) {
-    (void)line;
-    struct stat info;
-    return stat(path, &info) == 0;
-}
-int axms_file_is_file(const char* path, int line) {
-    (void)line;
-    struct stat info;
-    return stat(path, &info) == 0 && S_ISREG(info.st_mode);
-}
-int axms_file_is_dir(const char* path, int line) {
-    (void)line;
-    struct stat info;
-    return stat(path, &info) == 0 && S_ISDIR(info.st_mode);
-}
-
-long long axms_file_size(const char* path, int line) {
-    struct stat info;
-    if (stat(path, &info) != 0) {
-        system_fail(line, "get the size of", path);
-        return 0;
-    }
-    if (!S_ISREG(info.st_mode)) {
-        file_fail(line, "get the size of", path, "not a regular file");
-        return 0;
-    }
-    return (long long)info.st_size;
-}
-
-/* seconds since 1970 */
-long long axms_file_modified(const char* path, int line) {
-    struct stat info;
-    if (stat(path, &info) != 0) {
-        system_fail(line, "check", path);
-        return 0;
-    }
-    return (long long)info.st_mtime;
-}
-
-/* creates an empty file, or only updates the time of an existing one */
-void axms_file_touch(const char* path, int line) {
-    if (utime(path, NULL) == 0) return;
-    FILE* file = errno == ENOENT ? fopen(path, "ab") : NULL;
-    if (!file || fclose(file) != 0) system_fail(line, "touch", path);
-}
-
-void axms_file_delete(const char* path, int line) {
-    if (unlink(path) != 0) system_fail(line, "delete", path);
-}
-
-static int copy_content(const char* from, const char* to, int line) {
-    struct stat source, target;
-    if (stat(from, &source) == 0 && stat(to, &target) == 0 && source.st_dev == target.st_dev &&
-        source.st_ino == target.st_ino) {
-        file_fail(line, "copy", from, "source and destination are the same file");
-        return 0;
-    }
-    size_t size; /* bytes are copied as they are, so any file works */
-    char* data = slurp(from, &size, line);
-    if (!data) return 0;
-    FILE* file = fopen(to, "wb");
-    int good = file != NULL;
-    if (file) {
-        good = fwrite(data, 1, size, file) == size;
-        good = fclose(file) == 0 && good;
-    }
-    if (!good) system_fail(line, "write", to);
-    free(data);
-    return good;
-}
-
-void axms_file_copy(const char* from, const char* to, int line) { copy_content(from, to, line); }
-
-void axms_file_move(const char* from, const char* to, int line) {
-    if (rename(from, to) == 0) return;
-    if (errno != EXDEV) { /* another disk: copy, then delete */
-        system_fail(line, "move", from);
-        return;
-    }
-    if (copy_content(from, to, line) && unlink(from) != 0) system_fail(line, "delete", from);
-}
-
-void axms_file_make_dir(const char* path, int line) {
-    if (mkdir(path, 0777) != 0) system_fail(line, "create folder", path);
-}
-
-/* creates the missing parents too, and accepts a folder that already exists */
-void axms_file_make_dirs(const char* path, int line) {
-    char* part = axms_str_copy(path);
-    for (char* at = part + (*part != '\0');; ++at) {
-        if (*at != '/' && *at != '\0') continue;
-        const char saved = *at;
-        *at = '\0';
-        if (*part && mkdir(part, 0777) != 0 && errno != EEXIST) break;
-        *at = saved;
-        if (!saved) break;
-    }
-    free(part);
-    struct stat info;
-    if (stat(path, &info) != 0 || !S_ISDIR(info.st_mode))
-        file_fail(line, "create folder", path, "a part of it cannot be created");
-}
-
-void axms_file_remove_dir(const char* path, int line) {
-    if (rmdir(path) != 0) system_fail(line, "remove folder", path);
-}
-
-static char* join(const char* folder, const char* name) {
-    const size_t size = strlen(folder);
-    if (*name == '/' || !size) return axms_str_copy(name);
-    if (folder[size - 1] == '/') return axms_str_concat(folder, name);
-    char* with_slash = axms_str_concat(folder, "/");
-    char* result = axms_str_concat(with_slash, name);
-    free(with_slash);
-    return result;
-}
-
-/* adds the names in 'path'; with 'deep', the files in every folder below it */
-static int collect(AxList* list, const char* path, const char* prefix, int deep, int line) {
-    DIR* folder = opendir(path);
-    if (!folder) {
-        system_fail(line, "list", path);
-        return 0;
-    }
-    int good = 1;
-    struct dirent* entry;
-    while (good && (entry = readdir(folder)) != NULL) {
-        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
-        char* full = join(path, entry->d_name);
-        char* name = join(prefix, entry->d_name);
-        struct stat info;
-        /* lstat: links are listed, not followed, so there are no cycles */
-        if (deep && lstat(full, &info) == 0 && S_ISDIR(info.st_mode))
-            good = collect(list, full, name, deep, line);
-        else
-            push_text(list, name, strlen(name));
-        free(full);
-        free(name);
-    }
-    closedir(folder);
-    return good;
-}
-
-static AxList* listing(const char* path, int deep, int line) {
-    AxList* list = axms_list_new("s", 0);
-    if (!collect(list, path, "", deep, line)) {
-        axms_list_free(list);
-        return NULL;
-    }
-    axms_list_sort(list);
-    return list;
-}
-
-AxList* axms_file_list_dir(const char* path, int line) { return listing(path, 0, line); }
-AxList* axms_file_list_tree(const char* path, int line) { return listing(path, 1, line); }
-
-char* axms_file_current_dir(int line) {
-    size_t size = 256;
-    char* buffer = checked(malloc(size));
-    while (!getcwd(buffer, size)) {
-        if (errno != ERANGE) {
-            system_fail(line, "find", "the current folder");
-            free(buffer);
-            return NULL;
-        }
-        buffer = checked(realloc(buffer, size *= 2));
-    }
-    return buffer;
-}
-
-char* axms_file_join_path(const char* folder, const char* name, int line) {
-    (void)line;
-    return join(folder, name);
-}
-
-/* the part after the last '/', ignoring slashes at the end */
-static const char* last_name(const char* path, size_t* length) {
-    size_t end = strlen(path);
-    while (end > 1 && path[end - 1] == '/') --end;
-    size_t start = end;
-    while (start && path[start - 1] != '/') --start;
-    if (start == end && end) start = end - 1; /* the path is "/" */
-    *length = end - start;
-    return path + start;
-}
-
-/* where the extension starts; a leading dot, as in ".env", is part of the name */
-static size_t dot_of(const char* name, size_t length) {
-    for (size_t i = length; i > 1; --i)
-        if (name[i - 1] == '.') return (i == length && length == 2 && name[0] == '.') ? length : i - 1;
-    return length;
-}
-
-char* axms_file_base_name(const char* path, int line) {
-    (void)line;
-    size_t length;
-    const char* name = last_name(path, &length);
-    return copy_part(name, length);
-}
-
-char* axms_file_stem(const char* path, int line) {
-    (void)line;
-    size_t length;
-    const char* name = last_name(path, &length);
-    return copy_part(name, dot_of(name, length));
-}
-
-char* axms_file_extension(const char* path, int line) {
-    (void)line;
-    size_t length;
-    const char* name = last_name(path, &length);
-    const size_t dot = dot_of(name, length);
-    return copy_part(name + dot, length - dot);
-}
-
-char* axms_file_dir_name(const char* path, int line) {
-    (void)line;
-    size_t length;
-    size_t end = (size_t)(last_name(path, &length) - path);
-    while (end > 1 && path[end - 1] == '/') --end;
-    if (!end) return axms_str_copy(*path == '/' ? "/" : ".");
-    return copy_part(path, end);
-}
-
-char* axms_file_absolute_path(const char* path, int line) {
-    if (*path == '/') return axms_str_copy(path);
-    char* here = axms_file_current_dir(line);
-    if (!here) return NULL;
-    char* result = join(here, path);
-    free(here);
-    return result;
 }
 
 /* ---------- ordering LISTs ---------- */
@@ -1499,8 +1180,40 @@ int axms_list_compare(const AxList* a, const AxList* b) {
     return (a->length > b->length) - (a->length < b->length);
 }
 
+/* the positions of the entries, in the order of their keys */
+static long long* sorted_keys(const AxDict* dict) {
+    long long* order = checked(malloc((size_t)(dict->length + 1) * sizeof *order));
+    for (long long i = 0; i < dict->length; ++i) {
+        long long at = i;
+        while (at > 0 && compare_values(&dict->entries[order[at - 1]].key, &dict->entries[i].key,
+                                        dict->key_type) > 0) {
+            order[at] = order[at - 1];
+            --at;
+        }
+        order[at] = i;
+    }
+    return order;
+}
+
+/* pairs in key order: first the keys, then the values; a DICT that runs out is smaller */
+int axms_dict_compare(const AxDict* a, const AxDict* b) {
+    long long* left = sorted_keys(a);
+    long long* right = sorted_keys(b);
+    int result = 0;
+    for (long long i = 0; !result && i < a->length && i < b->length; ++i) {
+        result = compare_values(&a->entries[left[i]].key, &b->entries[right[i]].key, a->key_type);
+        if (!result)
+            result = compare_values(a->entries[left[i]].value, b->entries[right[i]].value,
+                                    a->value_type);
+    }
+    free(left);
+    free(right);
+    return result ? result : (a->length > b->length) - (a->length < b->length);
+}
+
 static int compare_values(const void* a, const void* b, const char* type) {
     if (*type == 'L') return axms_list_compare(*(AxList* const*)a, *(AxList* const*)b);
+    if (*type == 'D') return axms_dict_compare(*(AxDict* const*)a, *(AxDict* const*)b);
     sort_type = type;
     const int order = compare_items(a, b);
     return (order > 0) - (order < 0);

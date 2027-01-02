@@ -1,0 +1,6 @@
+SAY("top-level runs first");
+
+CUE main(LIST(STR) args) -> INT {
+    FOR (a IN args INDEX i) { SAY("arg {i}: {a}"); }
+    RETURN args.LEN();
+}

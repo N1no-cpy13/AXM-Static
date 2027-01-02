@@ -81,7 +81,8 @@ public:
         }
 
         // top-level statements become main()
-        auto* mainType = llvm::FunctionType::get(builder.getInt32Ty(), false);
+        auto* mainType = llvm::FunctionType::get(
+            builder.getInt32Ty(), {builder.getInt32Ty(), builder.getPtrTy()}, false);
         startFunction(llvm::Function::Create(
             mainType, llvm::Function::ExternalLinkage, "main", module));
         inMain = true;
@@ -95,9 +96,20 @@ public:
         for (const auto& s : program.statements)
             if (!s->global) statement(*s);
         if (!terminated()) {
+            // CUE main runs after the top-level statements; its result is the exit code
+            Value* code = builder.getInt32(0);
+            const auto entry = tasks.find("main");
+            if (entry != tasks.end()) {
+                llvm::Function* start = builder.GetInsertBlock()->getParent();
+                Value* args = runtime("axms_args", builder.getPtrTy(),
+                                      {start->getArg(0), start->getArg(1)});
+                Value* result = builder.CreateCall(entry->second, {args});
+                check();
+                code = builder.CreateTrunc(result, builder.getInt32Ty());
+            }
             freeFrom(0);
-            for (const auto& entry : globals) freeVariable(entry.second);
-            builder.CreateRet(builder.getInt32(0));
+            for (const auto& variable : globals) freeVariable(variable.second);
+            builder.CreateRet(code);
         }
 
         std::string problems;
@@ -628,13 +640,14 @@ private:
         const Type type = e.args[0]->type;
         const std::string& op = e.text;
         Value* result;
-        const bool order = type.isList() && op != "==" && op != "!=";
+        const bool order = (type.isList() || type.isDict()) && op != "==" && op != "!=";
         if (type == Type::Str || order) {
             using P = llvm::CmpInst::Predicate;
             const P predicate = op == "==" ? P::ICMP_EQ : op == "!=" ? P::ICMP_NE
                                 : op == "<" ? P::ICMP_SLT : op == ">" ? P::ICMP_SGT
                                 : op == "<=" ? P::ICMP_SLE : P::ICMP_SGE;
-            Value* compared = order ? runtime("axms_list_compare", builder.getInt32Ty(), {a, b})
+            const char* compare = type.isDict() ? "axms_dict_compare" : "axms_list_compare";
+            Value* compared = order ? runtime(compare, builder.getInt32Ty(), {a, b})
                                     : compareText(a, b);
             result = builder.CreateICmp(predicate, compared, builder.getInt32(0));
         } else {
@@ -1154,12 +1167,41 @@ private:
             discard(*e.args[1], separator);
             return result;
         }
+        if (name == "SORT" && e.args.size() == 2) {
+            llvm::Function* before = comparator(*signatures.at(e.args[1]->text), item);
+            // a copy is sorted, so the CUE cannot pull the items away under the sort
+            Value* copy = clone(walk(path), listType);
+            hold(copy, listType);
+            callRuntime("axms_list_sort_by", {copy, before});
+            check();
+            Value* list = walk(path);
+            unhold(copy);
+            callRuntime("axms_list_replace", {list, copy});
+            return nullptr;
+        }
         // SORT, REVERSE, CLEAR
         const std::string function = name == "SORT" ? "axms_list_sort"
                                      : name == "REVERSE" ? "axms_list_reverse"
                                                          : "axms_list_clear";
         callRuntime(function, {walk(path)});
         return nullptr;
+    }
+
+    // what the runtime's sort calls: two item addresses in, "a goes first" out
+    llvm::Function* comparator(const Task& task, const Type& item) {
+        auto* pointer = builder.getPtrTy();
+        auto* type = llvm::FunctionType::get(builder.getInt32Ty(), {pointer, pointer}, false);
+        auto* thunk = llvm::Function::Create(type, llvm::Function::InternalLinkage,
+                                             "before_" + task.name, module);
+        const auto back = builder.saveIP();
+        builder.SetInsertPoint(BasicBlock::Create(context, "entry", thunk));
+        std::vector<Value*> args;
+        for (llvm::Argument& address : thunk->args())
+            args.push_back(clone(builder.CreateLoad(typeOf(item), &address), item));
+        Value* answer = builder.CreateCall(tasks.at(task.name), args);
+        builder.CreateRet(builder.CreateZExt(answer, builder.getInt32Ty()));
+        builder.restoreIP(back);
+        return thunk;
     }
 
     Value* dictMethod(const Expr& e, const Path& path) {
@@ -1189,33 +1231,6 @@ private:
         return result;
     }
 
-    // ---------- @LOAD <file> ----------
-    static bool isFileFunction(const std::string& name) {
-        static const std::set<std::string> names = {
-            "READ", "READ_LINES", "READ_LINE", "COUNT_LINES", "FILE_HAS", "WRITE",
-            "APPEND", "APPEND_LINE", "WRITE_LINES", "REPLACE_IN_FILE", "EXISTS",
-            "IS_FILE", "IS_DIR", "SIZE", "MODIFIED", "TOUCH", "DELETE", "COPY", "MOVE",
-            "MAKE_DIR", "MAKE_DIRS", "REMOVE_DIR", "LIST_DIR", "LIST_TREE",
-            "CURRENT_DIR", "JOIN_PATH", "BASE_NAME", "DIR_NAME", "EXTENSION", "STEM",
-            "ABSOLUTE_PATH"};
-        return names.count(name) > 0;
-    }
-
-    // every one is axms_file_<name>(values..., line) and may fail
-    Value* fileCall(const Expr& e, const std::vector<Value*>& values) {
-        std::string function = "axms_file_";
-        for (char c : e.text) function += static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
-        std::vector<Value*> args = values;
-        args.push_back(builder.getInt32(e.line));
-        const bool boolean = e.type == Type::Bool;
-        llvm::Type* type = boolean ? builder.getInt32Ty() : typeOf(e.type);
-        Value* result = runtime(function, type, args);
-        check();
-        for (size_t i = 0; i < values.size(); ++i) discard(*e.args[i], values[i]);
-        if (e.type == Type::Void) return nullptr;
-        return boolean ? builder.CreateICmpNE(result, builder.getInt32(0)) : result;
-    }
-
     // ---------- @LOAD <math> and @LOAD <random> ----------
     Value* widen(Value* value, const Type& type) {
         return isSigned(type) ? builder.CreateSExt(value, builder.getInt64Ty())
@@ -1225,6 +1240,14 @@ private:
     Value* greater(Value* a, Value* b, const Type& type) {
         if (isFloating(type)) return builder.CreateFCmpOGT(a, b);
         return isSigned(type) ? builder.CreateICmpSGT(a, b) : builder.CreateICmpUGT(a, b);
+    }
+
+    // MIN, MAX, and CLAMP of anything with NAN is NAN
+    Value* orNan(Value* result, const std::vector<Value*>& values, const Type& type) {
+        if (!isFloating(type)) return result;
+        for (Value* v : values)
+            result = builder.CreateSelect(builder.CreateFCmpUNO(v, v), v, result);
+        return result;
     }
 
     // the largest value of an integer type
@@ -1301,7 +1324,6 @@ private:
 
         std::vector<Value*> v;
         for (const auto& arg : e.args) v.push_back(expression(*arg));
-        if (isFileFunction(name)) return fileCall(e, v);
         const Type first = e.args.empty() ? Type() : e.args[0]->type;
 
         if (name == "SEED") {
@@ -1374,13 +1396,13 @@ private:
                                      builder.CreateZExt(below, wide));
         }
         if (name == "MIN")
-            return builder.CreateSelect(greater(v[0], v[1], first), v[1], v[0]);
+            return orNan(builder.CreateSelect(greater(v[0], v[1], first), v[1], v[0]), v, first);
         if (name == "MAX")
-            return builder.CreateSelect(greater(v[1], v[0], first), v[1], v[0]);
+            return orNan(builder.CreateSelect(greater(v[1], v[0], first), v[1], v[0]), v, first);
         if (name == "CLAMP") {
             failIf(greater(v[1], v[2], first), e.line, "CLAMP() low is above high");
             Value* low = builder.CreateSelect(greater(v[1], v[0], first), v[1], v[0]);
-            return builder.CreateSelect(greater(low, v[2], first), v[2], low);
+            return orNan(builder.CreateSelect(greater(low, v[2], first), v[2], low), v, first);
         }
         if (name == "GCD" || name == "LCM" || (name == "POW" && !floating)) {
             const std::string function = name == "GCD" ? "axms_gcd"
@@ -1528,7 +1550,17 @@ private:
         if (isFloating(to)) {
             if (isSigned(from)) return builder.CreateSIToFP(value, target);
             if (isUnsigned(from)) return builder.CreateUIToFP(value, target);
-            return builder.CreateFPCast(value, target);
+            Value* result = builder.CreateFPCast(value, target);
+            if (to == Type::Float32 && from == Type::Float64) {
+                const auto infinite = [&](Value* x) {
+                    return builder.CreateFCmpOEQ(
+                        builder.CreateUnaryIntrinsic(llvm::Intrinsic::fabs, x),
+                        llvm::ConstantFP::getInfinity(x->getType()));
+                };
+                failIf(builder.CreateAnd(infinite(result), builder.CreateNot(infinite(value))),
+                       line, "value does not fit in FLOAT32");
+            }
+            return result;
         }
 
         const std::string message =
@@ -1626,6 +1658,14 @@ private:
             const Expr& argument = *e.args[0];
             const Type from = argument.type;
             if (from == Type::Str) return parseNumber(argument, target, e.line);
+            if (target == Type::Str && e.args.size() == 2) {
+                Value* number = builder.CreateFPCast(expression(argument), builder.getDoubleTy());
+                Value* digits = expression(*e.args[1]);
+                Value* text = runtime("axms_str_format", builder.getPtrTy(),
+                                      {number, digits, builder.getInt32(e.line)});
+                check();
+                return text;
+            }
             Value* value = expression(argument);
             Value* result;
             if (target == Type::Str) result = toText(value, from);

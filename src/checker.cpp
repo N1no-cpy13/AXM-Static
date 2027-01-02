@@ -32,11 +32,28 @@ bool isFail(const Stmt& s) {
            (s.expr->text == "FAIL" || (s.expr->builtin && s.expr->text == "EXIT"));
 }
 
+// a BREAK that ends the loop this block is the body of
+bool breaks(const Block& b) {
+    for (const auto& s : b) {
+        if (s->kind == Stmt::Kind::Break) return true;
+        if (s->kind == Stmt::Kind::While || s->kind == Stmt::Kind::For) continue;
+        if (breaks(s->body) || breaks(s->elseBody)) return true;
+        if (s->kind == Stmt::Kind::Case && breaks(s->body)) return true;
+    }
+    return false;
+}
+
+// WHILE (TRUE) without BREAK: nothing after it is ever reached
+bool endless(const Stmt& s) {
+    return s.kind == Stmt::Kind::While && s.expr->kind == Expr::Kind::Bool &&
+           s.expr->text == "TRUE" && !breaks(s.body);
+}
+
 // code after this block is not reached through it
 bool leaves(const Block& b) {
     for (const auto& s : b) {
         if (s->kind == Stmt::Kind::Return || s->kind == Stmt::Kind::Break ||
-            s->kind == Stmt::Kind::Continue || isFail(*s))
+            s->kind == Stmt::Kind::Continue || isFail(*s) || endless(*s))
             return true;
         if (s->kind == Stmt::Kind::Attempt && leaves(s->body) && leaves(s->elseBody))
             return true;
@@ -63,10 +80,7 @@ public:
         system = program.loads.count("system") > 0;
         regex = program.loads.count("regex") > 0;
         spaces = program.namespaces;
-        file = program.loads.count("file") > 0;
         for (const auto& info : program.enums) {
-            if (isBuiltin(info->name))
-                fail(info->line, info->name + " is built in");
             enumNames.insert(info->name);
         }
 
@@ -74,8 +88,9 @@ public:
         for (const Task& t : program.tasks) {
             if (spaces.count(t.name))
                 fail(t.line, t.name + " is already the name of a NAMESPACE");
-            if (t.name == "SLEEP" || t.name == "FAIL" || t.name == "TYPE" || isBuiltin(t.name))
+            if (t.name == "SLEEP" || t.name == "FAIL" || t.name == "TYPE")
                 fail(t.line, t.name + " is built in");
+            entryPoint(t);
             if (enumNames.count(t.name))
                 fail(t.line, t.name + " is already the name of an ENUM");
             if (!tasks.emplace(t.name, &t).second)
@@ -136,7 +151,7 @@ private:
     std::vector<Scope> scopes;
     const Task* current = nullptr;
     int loops = 0;
-    bool math = false, random = false, file = false, system = false, regex = false;  // @LOAD
+    bool math = false, random = false, system = false, regex = false;  // @LOAD
     std::set<std::string> spaces;
     std::set<std::string> enumNames;
     Names checked;                    // nullable variables known to hold a value
@@ -144,33 +159,6 @@ private:
 
     [[noreturn]] static void fail(int line, const std::string& message) {
         throw CompileError(line, message);
-    }
-
-    struct Signature { std::vector<Type> params; Type result; };
-
-    // every function of @LOAD <file> has fixed types
-    static const std::unordered_map<std::string, Signature>& fileFunctions() {
-        static const Type s = Type::Str, i = Type::Int64, b = Type::Bool, v = Type::Void;
-        static const Type lines = Type::listOf(Type::Str);
-        static const std::unordered_map<std::string, Signature> table = {
-            {"READ", {{s}, s}},            {"READ_LINES", {{s}, lines}},
-            {"READ_LINE", {{s, i}, s}},    {"COUNT_LINES", {{s}, i}},
-            {"FILE_HAS", {{s, s}, b}},     {"WRITE", {{s, s}, v}},
-            {"APPEND", {{s, s}, v}},       {"APPEND_LINE", {{s, s}, v}},
-            {"WRITE_LINES", {{s, lines}, v}},
-            {"REPLACE_IN_FILE", {{s, s, s}, i}},
-            {"EXISTS", {{s}, b}},          {"IS_FILE", {{s}, b}},
-            {"IS_DIR", {{s}, b}},          {"SIZE", {{s}, i}},
-            {"MODIFIED", {{s}, i}},        {"TOUCH", {{s}, v}},
-            {"DELETE", {{s}, v}},          {"COPY", {{s, s}, v}},
-            {"MOVE", {{s, s}, v}},         {"MAKE_DIR", {{s}, v}},
-            {"MAKE_DIRS", {{s}, v}},       {"REMOVE_DIR", {{s}, v}},
-            {"LIST_DIR", {{s}, lines}},    {"LIST_TREE", {{s}, lines}},
-            {"CURRENT_DIR", {{}, s}},      {"JOIN_PATH", {{s, s}, s}},
-            {"BASE_NAME", {{s}, s}},       {"DIR_NAME", {{s}, s}},
-            {"EXTENSION", {{s}, s}},       {"STEM", {{s}, s}},
-            {"ABSOLUTE_PATH", {{s}, s}}};
-        return table;
     }
 
     // functions that exist only after their @LOAD
@@ -187,31 +175,28 @@ private:
         static const std::set<std::string> inRegex = {"MATCH", "FIND", "GROUPS", "REPLACE"};
         if (inSystem.count(name)) return "system";
         if (inRegex.count(name)) return "regex";
-        if (fileFunctions().count(name)) return "file";
         return inMath.count(name) ? "math" : inRandom.count(name) ? "random" : nullptr;
     }
 
     bool loaded(const std::string& module) const {
         return module == "math"     ? math
-               : module == "file"   ? file
                : module == "system" ? system
                : module == "regex"  ? regex
                                     : random;
     }
 
-    // a name that a loaded module owns
-    bool isBuiltin(const std::string& name) const {
-        if (math && (name == "PI" || name == "E")) return true;
-        const char* module = moduleOf(name);
-        return module && loaded(module);
+    // NAN, INF, and PI or E of <math>, unless the program has its own variable of that name
+    bool builtinConstant(const std::string& name) const {
+        const bool known = name == "NAN" || name == "INF" ||
+                           (math && (name == "PI" || name == "E"));
+        return known && !find(name) && !(current && topLevelNames.count(name));
     }
 
     // a value that is known without running the program
     bool fixed(const Expr& e) const {
         switch (e.kind) {
             case Expr::Kind::Name:
-                return (math && (e.text == "PI" || e.text == "E")) ||
-                       (find(e.text) && !find(e.text)->shared);
+                return builtinConstant(e.text) || (find(e.text) && !find(e.text)->shared);
             case Expr::Kind::Index:
             case Expr::Kind::Method: return false;
             case Expr::Kind::Call:
@@ -226,7 +211,7 @@ private:
 
     // made only of number literals (PI and E count)
     bool flexible(const Expr& e) const {
-        if (math && e.kind == Expr::Kind::Name && (e.text == "PI" || e.text == "E")) return true;
+        if (e.kind == Expr::Kind::Name && builtinConstant(e.text)) return true;
         if (e.kind == Expr::Kind::Unary)
             return (e.text == "-" || e.text == "~") && flexible(*e.args[0]);
         if (e.kind == Expr::Kind::Binary) {
@@ -238,6 +223,36 @@ private:
         return untyped(e);
     }
 
+    // literals with a decimal point somewhere, as in 2 * 2.5
+    bool hasDecimal(const Expr& e) const {
+        if (e.kind == Expr::Kind::Float) return true;
+        if (e.kind == Expr::Kind::Name) return builtinConstant(e.text);
+        if (e.kind != Expr::Kind::Unary && e.kind != Expr::Kind::Binary) return false;
+        for (const auto& arg : e.args)
+            if (hasDecimal(*arg)) return true;
+        return false;
+    }
+
+    // values made only of literals: one decimal makes all of them FLOAT
+    Type literalHint(const std::vector<const Expr*>& values, Type hint) const {
+        if (isFloating(hint.notNull())) return hint;
+        bool decimals = false;
+        for (const Expr* v : values) {
+            if (!flexible(*v)) return hint;
+            decimals = decimals || hasDecimal(*v);
+        }
+        return decimals ? Type(Type::Float64) : hint;
+    }
+
+    // the entry point has one fixed shape
+    void entryPoint(const Task& t) const {
+        if (t.name != "main") return;
+        if (t.params.size() != 1 || t.params[0].type != Type::listOf(Type::Str) ||
+            t.params[0].value || t.returnType != Type::Int64)
+            fail(t.line, "CUE main is the entry point, write it as "
+                         "CUE main(LIST(STR) args) -> INT");
+    }
+
     static std::vector<const Stmt*> declarations(const Block& b) {
         std::vector<const Stmt*> result;
         for (const auto& s : b)
@@ -247,7 +262,7 @@ private:
 
     static bool alwaysReturns(const Block& b) {
         for (const auto& s : b) {
-            if (s->kind == Stmt::Kind::Return || isFail(*s)) return true;
+            if (s->kind == Stmt::Kind::Return || isFail(*s) || endless(*s)) return true;
             if (s->kind == Stmt::Kind::Attempt && alwaysReturns(s->body) &&
                 alwaysReturns(s->elseBody))
                 return true;
@@ -275,8 +290,8 @@ private:
     void declare(int line, const std::string& name, Type type,
                  bool constant = false, bool shared = false) {
         if (find(name)) fail(line, "variable '" + name + "' already exists");
-        if (isBuiltin(name) || enumNames.count(name) || spaces.count(name))
-            fail(line, "'" + name + "' cannot be used as a variable name");
+        if (enumNames.count(name)) fail(line, "'" + name + "' is already the name of an ENUM");
+        if (spaces.count(name)) fail(line, "'" + name + "' is already the name of a NAMESPACE");
         scopes.back()[name] = {type, constant, shared};
         checked.erase(name);
     }
@@ -341,7 +356,9 @@ private:
                 whenFalse.insert(bf.begin(), bf.end());
             }
         } else if (e.kind == Expr::Kind::Is) {
-            if (e.args[0]->kind == Expr::Kind::Name) whenTrue.insert(e.args[0]->text);
+            // x IS INT? is also TRUE for NULL, so it proves nothing
+            if (e.args[0]->kind == Expr::Kind::Name && !e.asked.nullable)
+                whenTrue.insert(e.args[0]->text);
         } else if (e.kind == Expr::Kind::Binary && (e.text == "==" || e.text == "!=")) {
             const Expr* name = e.args[0].get();
             const Expr* null = e.args[1].get();
@@ -376,6 +393,9 @@ private:
                 // check the value first: INT x = x is an error
                 expectType(*s.expr, s.type, "value of '" + s.name + "'");
                 declare(s.line, s.name, s.type, s.constant, s.shared);
+                // it starts with a real value, so there is nothing to check
+                if (s.type.nullable && !s.shared && !s.expr->type.nullable)
+                    checked.insert(s.name);
                 break;
             case Stmt::Kind::Assign: assign(s); break;
             case Stmt::Kind::If: {
@@ -404,6 +424,11 @@ private:
                     checked.insert(yes.begin(), yes.end());
                     block(s.body);
                 });
+                if (!breaks(s.body)) {  // the loop only ends when the condition is FALSE
+                    Names yes, no;
+                    facts(*s.expr, yes, no);
+                    checked.insert(no.begin(), no.end());
+                }
                 break;
             case Stmt::Kind::For: {
                 // FOR (i IN n) counts; over a LIST, DICT, or STR it visits items,
@@ -446,9 +471,17 @@ private:
                     if (!leaves(body)) after = any ? both(after, checked) : checked;
                     any = any || !leaves(body);
                 };
+                std::set<std::string> seen;
                 for (StmtPtr& c : s.body) {
                     checked = before;
                     expectType(*c->expr, subject, "CASE value");
+                    const Expr* v = c->expr.get();
+                    const bool minus = v->kind == Expr::Kind::Unary && v->text == "-";
+                    if (minus) v = v->args[0].get();
+                    if ((v->kind == Expr::Kind::Int || v->kind == Expr::Kind::Char ||
+                         v->kind == Expr::Kind::Str || v->kind == Expr::Kind::Enum) &&
+                        !seen.insert((minus ? "-" : "+") + v->text).second)
+                        fail(c->line, "this CASE value was already used, it can never run");
                     branch(c->body);
                 }
                 checked = before;
@@ -532,10 +565,14 @@ private:
                                       : s.op + " only works on numbers");
         expectType(*s.expr, type, "value of '" + s.name + "'");
 
-        // storing something that may be NULL undoes an earlier check
-        if (!s.target && s.op == "=" && wasNullable && s.expr->type.nullable) {
-            checked.erase(s.name);
-            killed.push_back(s.name);
+        // storing a value counts as a check, storing what may be NULL undoes it
+        if (!s.target && s.op == "=" && wasNullable) {
+            if (s.expr->type.nullable) {
+                checked.erase(s.name);
+                killed.push_back(s.name);
+            } else if (!find(s.name)->shared) {
+                checked.insert(s.name);
+            }
         }
     }
 
@@ -550,7 +587,12 @@ private:
 
     Type expression(Expr& e, Type hint = Type::Void) {
         switch (e.kind) {
-            case Expr::Kind::Int: return e.type = integer(e, hint.notNull(), false);
+            case Expr::Kind::Int:
+                if (isFloating(hint.notNull())) {  // FLOAT f = 3;
+                    e.kind = Expr::Kind::Float;
+                    return e.type = decimal(e, hint.notNull());
+                }
+                return e.type = integer(e, hint.notNull(), false);
             case Expr::Kind::Float: return e.type = decimal(e, hint.notNull());
             case Expr::Kind::Char: return e.type = Type::Char;
             case Expr::Kind::Str: return e.type = Type::Str;
@@ -558,9 +600,12 @@ private:
             case Expr::Kind::Enum: return e.type;
             case Expr::Kind::Is: return e.type = isType(e);
             case Expr::Kind::Name: {
-                if (math && (e.text == "PI" || e.text == "E")) {
+                if (builtinConstant(e.text)) {
                     e.kind = Expr::Kind::Float;
-                    e.text = e.text == "PI" ? "3.141592653589793" : "2.718281828459045";
+                    e.text = e.text == "PI"    ? "3.141592653589793"
+                             : e.text == "E"   ? "2.718281828459045"
+                             : e.text == "NAN" ? "nan"
+                                               : "inf";
                     return e.type = decimal(e, hint.notNull());
                 }
                 const Type declared = lookup(e.line, e.text);
@@ -601,7 +646,9 @@ private:
                     first = arg.get();
                     break;
                 }
-            item = value(*first);
+            std::vector<const Expr*> items;
+            for (const auto& arg : e.args) items.push_back(arg.get());
+            item = value(*first, literalHint(items, Type()));
         }
         for (ExprPtr& arg : e.args) expectType(*arg, item, "list item");
         return Type::listOf(item);
@@ -616,7 +663,9 @@ private:
         } else {
             if (e.args.empty()) fail(e.line, "the type of {} is unknown here");
             key = present(*e.args[0]);
-            item = value(*e.args[1]);
+            std::vector<const Expr*> values;
+            for (size_t i = 1; i < e.args.size(); i += 2) values.push_back(e.args[i].get());
+            item = value(*e.args[1], literalHint(values, Type()));
             if (key.managed() ? key != Type::Str : isFloating(key))
                 fail(e.line, "a DICT key must be an integer, STR, CHAR, or BOOL");
         }
@@ -684,12 +733,30 @@ private:
         return task.returnType;
     }
 
+    // SORT(f): f(a, b) is TRUE when a belongs before b
+    Type sortBy(Expr& e, const Type& source) {
+        const Type item = source.element();
+        const Expr& given = *e.args[1];
+        const auto it = given.kind == Expr::Kind::Name ? tasks.find(given.text) : tasks.end();
+        const std::string wanted = ".SORT() needs a CUE that takes (" + typeName(item) + ", " +
+                                   typeName(item) + ") and returns BOOL";
+        if (it == tasks.end()) fail(e.line, wanted);
+        const Task& task = *it->second;
+        if (task.params.size() != 2 || task.params[0].type != item ||
+            task.params[1].type != item || task.returnType != Type::Bool)
+            fail(e.line, wanted);
+        changeable(*e.args[0], ".SORT()");
+        return Type::Void;
+    }
+
     Type method(Expr& e) {
         Expr& target = *e.args[0];
         const Type source = present(target);
         const std::string& name = e.text;
         if (source.isList() && (name == "MAP" || name == "FILTER" || name == "REDUCE"))
             return apply(e, source);
+        if (source.isList() && name == "SORT" && e.args.size() == 2)
+            return sortBy(e, source);
 
         std::vector<Type> params;
         Type result = Type::Void;
@@ -765,7 +832,9 @@ private:
                 first = arg.get();
                 break;
             }
-        const Type type = present(*first, hint);
+        std::vector<const Expr*> values;
+        for (const auto& arg : e.args) values.push_back(arg.get());
+        const Type type = present(*first, literalHint(values, hint));
         for (const auto& arg : e.args) expectType(*arg, type, "value of " + e.text + "()");
         return type;
     }
@@ -799,14 +868,6 @@ private:
             if (name == "REPLACE") return Type::Str;
             return Type::listOf(Type::Str);
         }
-        const auto entry = fileFunctions().find(name);
-        if (entry != fileFunctions().end()) {
-            const Signature& signature = entry->second;
-            count(e, signature.params.size());
-            for (size_t i = 0; i < e.args.size(); ++i)
-                expectType(*e.args[i], signature.params[i], "value of " + name + "()");
-            return signature.result;
-        }
         hint = hint.notNull();
         const Type floatHint = isFloating(hint) ? hint : Type(Type::Float64);
         const auto wrong = [&](const std::string& wanted, const Type& got) {
@@ -821,7 +882,7 @@ private:
         const auto floats = [&](size_t n) {
             count(e, n);
             const Type type = same(e, floatHint);
-            if (!isFloating(type)) wrong("FLOAT (write 2.0, not 2)", type);
+            if (!isFloating(type)) wrong("FLOAT", type);
             return type;
         };
         const auto integers = [&](size_t n) {
@@ -902,6 +963,7 @@ private:
 
     static Type decimal(const Expr& e, Type hint) {
         const Type type = isFloating(hint) ? hint : Type::Float64;
+        if (e.text == "nan" || e.text == "inf") return type;  // NAN and INF
         const double number = std::strtod(e.text.c_str(), nullptr);
         if (!std::isfinite(number) || (type == Type::Float32 && number > FLT_MAX))
             fail(e.line, e.text + " does not fit in " + typeName(type));
@@ -914,7 +976,7 @@ private:
             if (present(operand) != Type::Bool) fail(e.line, "NOT needs BOOL");
             return Type::Bool;
         }
-        if (operand.kind == Expr::Kind::Int)  // -128 fits in INT8, 128 does not
+        if (operand.kind == Expr::Kind::Int && !isFloating(hint.notNull()))  // -128 fits in INT8
             return operand.type = integer(operand, hint.notNull(), true);
         const Type type = present(operand, hint);
         if (e.text == "~") {
@@ -935,6 +997,7 @@ private:
 
         Expr& a = *e.args[0];
         Expr& b = *e.args[1];
+        if (!logic) hint = literalHint({&a, &b}, hint);
         if (a.kind == Expr::Kind::Null || b.kind == Expr::Kind::Null)
             return nullTest(e);
 
@@ -971,7 +1034,7 @@ private:
         const bool equality = op == "==" || op == "!=";
         if (left.isList() || left.isDict()) {
             if (!equality && !(compare && ordered(left)))
-                fail(e.line, compare && left.isList()
+                fail(e.line, compare
                                  ? typeName(left) + " has no order, only == and !="
                                  : std::string("a LIST or DICT cannot be used with '") + op + "'");
             return Type::Bool;
@@ -988,9 +1051,11 @@ private:
     }
 
     // a LIST can be ordered when its items can
+    // a DICT is ordered by its sorted keys and their values
     static bool ordered(const Type& t) {
-        return t.isList() && (sortable(t.element()) ||
-                              (!t.element().nullable && ordered(t.element())));
+        return (t.isList() || t.isDict()) &&
+               (sortable(t.element()) ||
+                (!t.element().nullable && ordered(t.element())));
     }
 
     // x IS INT: the type is fixed, only NULL is decided while running
@@ -1019,7 +1084,15 @@ private:
     Type call(Expr& e, Type hint) {
         const Type target = typeFromName(e.text);
         if (target == Type::Str) {  // STR(x)
-            if (e.args.size() != 1) fail(e.line, "STR() takes 1 value");
+            if (e.args.size() == 2) {  // STR(x, digits)
+                const bool literal = flexible(*e.args[0]);
+                const Type given = present(*e.args[0], literal ? Type(Type::Float64) : Type());
+                if (!isFloating(given))
+                    fail(e.line, "STR() with digits needs a FLOAT, got " + typeName(given));
+                expectType(*e.args[1], Type::Int64, "STR() digits");
+                return target;
+            }
+            if (e.args.size() != 1) fail(e.line, "STR() takes a value, and digits for a FLOAT");
             const Type from = present(*e.args[0]);
             if (from == Type::Str) fail(e.line, "STR() of a STR does nothing");
             return target;
@@ -1033,7 +1106,9 @@ private:
         }
         if (isNumber(target)) {  // INT8(x), INT("42"), INT('a')
             if (e.args.size() != 1) fail(e.line, e.text + "() takes 1 value");
-            const Type from = present(*e.args[0], target);
+            // FLOAT(7 / 2) converts the result of an integer division
+            const bool whole = isFloating(target) && !hasDecimal(*e.args[0]);
+            const Type from = present(*e.args[0], whole ? Type() : target);
             const bool code = (from == Type::Char || from.isEnum()) && isInteger(target);
             if (!isNumber(from) && from != Type::Str && !code)
                 fail(e.line, e.text + "() cannot convert " + typeName(from));
@@ -1050,7 +1125,7 @@ private:
 
         if (e.text == "SLEEP") {
             if (e.args.size() != 1) fail(e.line, "SLEEP() takes 1 value");
-            expectType(*e.args[0], Type::Float64, "SLEEP() seconds (write 1.0, not 1)");
+            expectType(*e.args[0], Type::Float64, "SLEEP() seconds");
             return Type::Void;
         }
 

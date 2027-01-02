@@ -110,6 +110,8 @@ public:
                 lexLoad();
             } else if (isDigit(c)) {
                 lexNumber();
+            } else if (c == 'r' && peek(1) == '"') {
+                lexRaw();
             } else if (isNameStart(c)) {
                 lexName();
             } else if (c == '"' || c == '\'') {
@@ -219,14 +221,89 @@ private:
             text);
     }
 
-    void lexString(char quote) {
+    bool tripleQuote() const { return peek() == '"' && peek(1) == '"' && peek(2) == '"'; }
+
+    // the line break right after an opening \"\"\" is not part of the text
+    void skipFirstBreak() {
+        if (peek() == '\r' && peek(1) == '\n') ++pos;
+        if (peek() == '\n') {
+            ++pos;
+            ++line;
+        }
+    }
+
+    // r"..." and r\"\"\"...\"\"\": every character is taken as written, no escapes, no {values}
+    void lexRaw() {
         ++pos;
+        const int first = line;
+        const bool triple = tripleQuote();
+        pos += triple ? 3 : 1;
+        if (triple) skipFirstBreak();
         std::string value;
         while (true) {
-            if (pos >= src.size() || peek() == '\n' || peek() == '\r')
-                fail("string is not closed");
+            if (pos >= src.size() || (!triple && (peek() == '\n' || peek() == '\r')))
+                throw CompileError(first, "string is not closed");
+            if (peek() == '"' && (!triple || (tripleQuote() && peek(3) != '"'))) break;
+            const char c = src[pos++];
+            if (c == '\r' && peek() == '\n') continue;
+            if (c == '\n') ++line;
+            value += c;
+            if (c == '{' || c == '}') value += c;  // the parser reads {{ as a plain brace
+        }
+        pos += triple ? 3 : 1;
+        tokens.push_back({TokenKind::StringLiteral, value, first});
+    }
+
+    void lexString(char quote) {
+        const int first = line;
+        const bool triple = quote == '"' && tripleQuote();
+        if (triple) {
+            pos += 2;
+        }
+        ++pos;
+        if (triple) skipFirstBreak();
+        std::string value;
+        bool rawInner = false;
+        int depth = 0;    // inside the {value} of a "..."
+        char inner = 0;   // the quote of a STR or CHAR written inside that value
+        while (true) {
+            if (pos >= src.size() || (!triple && (peek() == '\n' || peek() == '\r')))
+                throw CompileError(
+                    first, depth > 0 ? "string is not closed ('{' starts a value, write '{{' "
+                                       "for a brace)"
+                                     : "string is not closed");
             char c = src[pos++];
-            if (c == quote) break;
+            if (c == '\r' && peek() == '\n') continue;
+            if (c == '\n') ++line;
+            if (inner) {  // kept as written, the value is read again later
+                value += c;
+                if (c == '\\' && !rawInner && pos < src.size()) value += src[pos++];
+                else if (c == inner) inner = 0;
+                continue;
+            }
+            if (depth > 0 && (c == '"' || c == '\'')) {
+                inner = c;
+                rawInner = c == '"' && !value.empty() && value.back() == 'r' &&
+                           (value.size() == 1 || !isNameChar(value[value.size() - 2]));
+                value += c;
+                continue;
+            }
+            if (c == quote) {
+                if (!triple) break;
+                if (peek() == '"' && peek(1) == '"' && peek(2) != '"') {
+                    pos += 2;
+                    break;
+                }
+            }
+            if (quote == '"' && (c == '{' || c == '}')) {
+                if (depth == 0 && peek() == c) {
+                    value += c;
+                    value += src[pos++];
+                    continue;
+                }
+                if (c == '{') ++depth;
+                else if (depth > 0) --depth;
+            }
             if (c == '\\') {
                 const char e = peek();
                 ++pos;
@@ -239,7 +316,7 @@ private:
             value += c;
         }
         if (quote == '"') {
-            add(TokenKind::StringLiteral, value);
+            tokens.push_back({TokenKind::StringLiteral, value, first});
             return;
         }
         // '...' is exactly one ASCII character
@@ -252,6 +329,11 @@ private:
         for (const auto& op : OPERATORS) {
             const std::string text = op.first;
             if (src.compare(pos, text.size(), text) != 0) continue;
+            // ++ and -- only end a statement: in x--1 they are two operators
+            if (text == "++" || text == "--") {
+                const size_t after = src.find_first_not_of(" \t\r\n", pos + 2);
+                if (after == std::string::npos || src[after] != ';') continue;
+            }
             pos += text.size();
             add(op.second, text);
             return;

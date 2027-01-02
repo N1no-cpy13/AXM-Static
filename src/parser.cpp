@@ -34,10 +34,10 @@ public:
         Program result;
         while (check(TokenKind::KwLoad)) {
             const std::string name = cur().text;
-            if (name != "math" && name != "random" && name != "file" &&
-                name != "system" && name != "regex")
+            if (name != "math" && name != "random" && name != "system" &&
+                name != "regex")
                 fail("unknown module <" + name + ">, there are <math>, <random>, "
-                     "<file>, <system>, and <regex>");
+                     "<system>, and <regex>");
             if (!result.loads.insert(name).second) fail("<" + name + "> is loaded twice");
             advance();
         }
@@ -491,7 +491,7 @@ private:
             } else if (c == '}') {
                 throw CompileError(line, "'}' without '{' in a STR, write '}}' for a brace");
             } else if (c == '{') {
-                const size_t close = source.find('}', i);
+                const size_t close = closingBrace(source, i);
                 if (close == std::string::npos)
                     throw CompileError(line, "'{' is not closed in a STR, write '{{' for a brace");
                 flush();
@@ -506,6 +506,30 @@ private:
         if (!inserted) return makeExpr(Expr::Kind::Str, plain, line);
         flush();
         return joined;
+    }
+
+    // the '}' of the '{' at `open`: braces and quotes inside the value are skipped
+    static size_t closingBrace(const std::string& source, size_t open) {
+        int depth = 0;
+        char quote = 0;
+        bool raw = false;
+        for (size_t i = open; i < source.size(); ++i) {
+            const char c = source[i];
+            if (quote) {
+                if (c == '\\' && !raw) ++i;
+                else if (c == quote) quote = 0;
+            } else if (c == '"' || c == '\'') {
+                quote = c;
+                raw = c == '"' && i > 0 && source[i - 1] == 'r' &&
+                      (i < 2 || !(std::isalnum(static_cast<unsigned char>(source[i - 2])) ||
+                                  source[i - 2] == '_'));
+            } else if (c == '{') {
+                ++depth;
+            } else if (c == '}' && --depth == 0) {
+                return i;
+            }
+        }
+        return std::string::npos;
     }
 
     ExprPtr interpolation(const std::string& code, int line) {

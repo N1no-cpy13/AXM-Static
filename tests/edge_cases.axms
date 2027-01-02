@@ -1,0 +1,44 @@
+// regressions: each of these was wrong before
+INT x = 5;
+SAY(x--1, 5--3);
+x--;
+SAY(x);
+
+STR? name = NULL;
+IF (name IS STR) { SAY(name.LEN()); }
+SAY(name IS STR?);
+
+FLOAT big = 1000000000000000000000000000000000000000.0;
+ATTEMPT { SAY(FLOAT32(big)); }
+OTHERWISE (message, line) { SAY(message); }
+
+STR word = "héllo";
+ATTEMPT { SAY(word.SLICE(0, 2)); }
+OTHERWISE (message, line) { SAY(message); }
+SAY(word.SLICE(0, 3), word[3..6]);
+
+LIST(STR) names = ["a", "b"];
+SAY("{names.JOIN(", ")} | {"x}}" + "{{"} | {{ok}}");
+SAY("{names.JOIN(\"-\")}", "{{{names.LEN()}}}", "{ {"k": 1}["k"] }");
+
+CUE count_to(INT top) -> INT {
+    INT i = 0;
+    WHILE (TRUE) {
+        i++;
+        IF (i == top) { RETURN i; }
+    }
+}
+INT? later = NULL;
+WHILE (later == NULL) { later = count_to(3); }
+SAY(later + 1);
+
+FLOAT whole = 3;
+FLOAT half = 7 / 2;
+FLOAT32 small = -2;
+whole += 1;
+SAY(whole, half, small, FLOAT(7 / 2), 2 * 2.5, whole > 1);
+LIST(FLOAT) values = [1, -2, 3.5];
+SAY(values, [1, 2.5]);
+
+CUE twice(FLOAT x = 4) -> FLOAT { RETURN x * 2; }
+SAY(twice(), twice(5));

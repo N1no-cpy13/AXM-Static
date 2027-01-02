@@ -36,7 +36,11 @@ int main(int argc, char** argv) {
         input.compare(input.size() - extension.size(), extension.size(), extension) != 0)
         return usage();
     if (output.empty()) output = input.substr(0, input.size() - extension.size());
-    if (output == input) return usage();
+    if (output.size() >= extension.size() &&
+        output.compare(output.size() - extension.size(), extension.size(), extension) == 0) {
+        std::cerr << "error: the output '" << output << "' would overwrite a source file\n";
+        return 1;
+    }
 
     std::ifstream file(input, std::ios::binary);
     if (!file) {

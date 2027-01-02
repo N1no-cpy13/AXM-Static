@@ -1,0 +1,12 @@
+// module names can still be used for your own variables and CUEs 
+@LOAD <math>
+@LOAD <regex>
+
+INT! MAX = 100;
+SAY(MAX(MAX, 250), MIN(MAX, 5));
+
+CUE FIND(INT a) -> INT { RETURN a + MAX; }
+SAY(FIND(1), MATCH("abc", "b"));
+
+FLOAT PI = 3.0;
+SAY(PI * 2.0, SQRT(PI * 3.0));

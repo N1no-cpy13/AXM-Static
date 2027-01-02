@@ -102,7 +102,10 @@ FOR (i IN 5) {
 - Ranges such as `FOR (i IN 1..5)` and `text[0..3]`, `++` and `--`, and `/* block comments */`
 - Optional modules: `@LOAD <math>`, `<random>`, `<system>` and `<regex>`
 - Default parameters, `NAMESPACE`, `TYPE(x)` and `x IS INT`
-- `MAP`, `FILTER` and `REDUCE` on lists
+- `MAP`, `FILTER`, `REDUCE` and `SORT(cue)` on lists
+- Text over several lines with `"""..."""`, raw text with `r"..."`, and `STR(x, 2)` for a fixed number of digits
+- `NAN` and `INF`, and ordering of lists and dictionaries with `<` and `>`
+- An optional `CUE main(LIST(STR) args) -> INT` that receives the command line
 
 The full rules are in [docs/v3.md](docs/v3.md).
 
@@ -120,4 +123,3 @@ tests/       example programs you can run
 - Recursion stops with an error after 200,000 levels, or earlier when the stack is nearly full.
 - No classes or imports yet.
 - CUEs can only use top-level variables marked `SHARED`.
-- `DICT` values cannot be ordered with `<` or `>`.
