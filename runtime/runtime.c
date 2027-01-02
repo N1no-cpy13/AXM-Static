@@ -1,6 +1,7 @@
 /* runtime/runtime.c - functions linked into every compiled AXM Static program */
 #include <errno.h>
 #include <math.h>
+#include <regex.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -149,10 +150,14 @@ void axms_leave(void) { --depth; }
 /* ---------- ENUM ---------- */
 /* 'type' is E followed by the names, separated by commas */
 static const char* enum_name(const char* type, int value, size_t* length) {
-    const char* name = type + 1;
-    while (value-- > 0) name = strchr(name, ',') + 1;
-    *length = strcspn(name, ",");
-    return name;
+    const char* at = type + 1;
+    for (;;) { /* number:name pairs */
+        char* colon;
+        const long number = strtol(at, &colon, 10);
+        *length = strcspn(colon + 1, ",");
+        if (number == value || !colon[1 + *length]) return colon + 1;
+        at = colon + *length + 2;
+    }
 }
 
 void axms_enum(int value, const char* type) {
@@ -1481,4 +1486,168 @@ char* axms_file_absolute_path(const char* path, int line) {
     char* result = join(here, path);
     free(here);
     return result;
+}
+
+/* ---------- ordering LISTs ---------- */
+static int compare_values(const void* a, const void* b, const char* type);
+
+int axms_list_compare(const AxList* a, const AxList* b) {
+    for (long long i = 0; i < a->length && i < b->length; ++i) {
+        const int order = compare_values(a->items + i * a->size, b->items + i * b->size, a->type);
+        if (order) return order;
+    }
+    return (a->length > b->length) - (a->length < b->length);
+}
+
+static int compare_values(const void* a, const void* b, const char* type) {
+    if (*type == 'L') return axms_list_compare(*(AxList* const*)a, *(AxList* const*)b);
+    sort_type = type;
+    const int order = compare_items(a, b);
+    return (order > 0) - (order < 0);
+}
+
+/* ---------- DICT methods ---------- */
+AxList* axms_dict_values(const AxDict* dict) {
+    AxList* list = axms_list_new(dict->value_type, dict->length);
+    for (long long i = 0; i < dict->length; ++i) {
+        void* item = item_at(list, i);
+        memcpy(item, dict->entries[i].value, (size_t)list->size);
+        own_value(item, list->type);
+    }
+    return list;
+}
+
+void axms_dict_clear(AxDict* dict) {
+    for (long long i = 0; i < dict->length; ++i) {
+        drop_value(&dict->entries[i].key, dict->key_type);
+        drop_value(dict->entries[i].value, dict->value_type);
+    }
+    dict->length = 0;
+    reindex(dict);
+}
+
+/* ---------- @LOAD <system> ---------- */
+char* axms_input(const char* prompt, int line) {
+    fputs(prompt, stdout);
+    fflush(stdout);
+    char* text = NULL;
+    size_t room = 0;
+    ssize_t length = getline(&text, &room, stdin);
+    if (length < 0) {
+        free(text);
+        axms_fail(line, "INPUT() reached the end of the input");
+        return NULL;
+    }
+    while (length && (text[length - 1] == '\n' || text[length - 1] == '\r')) text[--length] = '\0';
+    return text;
+}
+
+void axms_exit(long long code) {
+    fflush(stdout);
+    exit((int)code);
+}
+
+void axms_assert_failed(int line, const char* message) {
+    char* text = axms_str_concat(*message ? "assertion failed: " : "assertion failed", message);
+    axms_fail(line, text);
+    free(text);
+}
+
+/* ---------- @LOAD <regex>: POSIX extended patterns ---------- */
+static int compile_pattern(regex_t* regex, const char* pattern, int line) {
+    if (regcomp(regex, pattern, REG_EXTENDED) == 0) return 1;
+    axms_fail(line, "invalid regex pattern");
+    return 0;
+}
+
+int axms_regex_match(const char* text, const char* pattern, int line) {
+    regex_t regex;
+    if (!compile_pattern(&regex, pattern, line)) return 0;
+    const int found = regexec(&regex, text, 0, NULL, 0) == 0;
+    regfree(&regex);
+    return found;
+}
+
+/* walks the non-overlapping matches; returns the next position, or NULL at the end */
+static const char* next_match(const regex_t* regex, const char* start, const char* at,
+                              regmatch_t* found, size_t count) {
+    if (regexec(regex, at, count, found, at == start ? 0 : REG_NOTBOL) != 0) return NULL;
+    return at + found[0].rm_so;
+}
+
+AxList* axms_regex_find(const char* text, const char* pattern, int line) {
+    regex_t regex;
+    if (!compile_pattern(&regex, pattern, line)) return NULL;
+    AxList* list = axms_list_new("s", 0);
+    regmatch_t found[1];
+    const char* at = text;
+    const char* match;
+    while ((match = next_match(&regex, text, at, found, 1)) != NULL) {
+        const size_t size = (size_t)(found[0].rm_eo - found[0].rm_so);
+        push_text(list, match, size);
+        if (size) at = match + size;
+        else if (*match) at = match + 1;
+        else break;
+    }
+    regfree(&regex);
+    return list;
+}
+
+/* the whole first match, then each ( ) group; empty when nothing matches */
+AxList* axms_regex_groups(const char* text, const char* pattern, int line) {
+    regex_t regex;
+    if (!compile_pattern(&regex, pattern, line)) return NULL;
+    AxList* list = axms_list_new("s", 0);
+    const size_t count = regex.re_nsub + 1;
+    regmatch_t* found = checked(malloc(count * sizeof *found));
+    if (regexec(&regex, text, count, found, 0) == 0)
+        for (size_t i = 0; i < count; ++i) {
+            if (found[i].rm_so < 0) push_text(list, "", 0);
+            else push_text(list, text + found[i].rm_so, (size_t)(found[i].rm_eo - found[i].rm_so));
+        }
+    free(found);
+    regfree(&regex);
+    return list;
+}
+
+static void add_part(Text* out, const char* text, size_t length) {
+    char* part = copy_part(text, length);
+    add(out, part);
+    free(part);
+}
+
+/* \1 to \9 in the replacement stand for the groups, \0 for the whole match */
+char* axms_regex_replace(const char* text, const char* pattern, const char* with, int line) {
+    regex_t regex;
+    if (!compile_pattern(&regex, pattern, line)) return NULL;
+    Text out = {NULL, 0, 0};
+    add(&out, "");
+    regmatch_t found[10];
+    const char* at = text;
+    const char* match;
+    while ((match = next_match(&regex, text, at, found, 10)) != NULL) {
+        const size_t size = (size_t)(found[0].rm_eo - found[0].rm_so);
+        add_part(&out, at, (size_t)(match - at));
+        for (const char* c = with; *c; ++c) {
+            if (*c == '\\' && c[1] >= '0' && c[1] <= '9') {
+                const regmatch_t group = found[*++c - '0'];
+                if (group.rm_so >= 0)
+                    add_part(&out, at + group.rm_so, (size_t)(group.rm_eo - group.rm_so));
+            } else {
+                add_part(&out, c, 1);
+            }
+        }
+        if (size) {
+            at = match + size;
+        } else if (*match) { /* an empty match: keep one byte and go on */
+            add_part(&out, match, 1);
+            at = match + 1;
+        } else {
+            at = match;
+            break;
+        }
+    }
+    add(&out, at);
+    regfree(&regex);
+    return out.text;
 }

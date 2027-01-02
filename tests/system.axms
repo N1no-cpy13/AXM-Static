@@ -1,0 +1,20 @@
+// @LOAD <system>: run with   printf 'Ana\n20\n' | ./tests/system
+@LOAD <system>
+
+STR name = INPUT("name? ");
+INT age = INT(INPUT("age? "));
+SAY("{name} is {age}");
+ASSERT(age > 0);
+
+ATTEMPT { ASSERT(age > 100, "too young"); }
+OTHERWISE (message, line) { SAY(message); }
+ATTEMPT { SAY(INPUT()); }
+OTHERWISE (message, line) { SAY(message); }
+
+CUE stop(INT code) -> INT {
+    SAY("bye");
+    EXIT(code);
+}
+
+SAY(stop(3));
+SAY("never printed");

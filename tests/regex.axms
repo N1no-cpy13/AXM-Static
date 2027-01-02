@@ -1,0 +1,12 @@
+// @LOAD <regex>: POSIX extended patterns
+@LOAD <regex>
+
+STR text = "order 42 shipped, order 7 pending";
+SAY(MATCH(text, "order [0-9]+"), MATCH(text, "^shipped"));
+SAY(FIND(text, "[0-9]+"));
+SAY(GROUPS(text, "([a-z]+) ([0-9]+)"), GROUPS(text, "zzz"));
+SAY(REPLACE(text, "order ([0-9]+)", "#\\1"));
+SAY(REPLACE("abc", "x*", "-"));
+
+ATTEMPT { SAY(MATCH(text, "(")); }
+OTHERWISE (message, line) { SAY(message); }

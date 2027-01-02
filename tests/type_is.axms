@@ -1,0 +1,14 @@
+// TYPE() and IS
+ENUM Color { RED }
+INT x = 5;
+STR? name = NULL;
+LIST(STR) words = [];
+
+SAY(TYPE(x), TYPE(name), TYPE(words), TYPE(2.5), TYPE(Color.RED));
+SAY(x IS INT, x IS STR, x IS NOT STR, words IS LIST(STR));
+SAY(name IS NULL, name IS NOT NULL, name IS STR, name IS STR?);
+
+name = "axm";
+IF (name IS STR) {
+    SAY("length {name.LEN()}");
+}

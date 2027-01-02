@@ -48,6 +48,7 @@ void printExpr(const Expr& e, std::ostream& out) {
         case Expr::Kind::Unary:
         case Expr::Kind::Binary:
         case Expr::Kind::Call:
+        case Expr::Kind::Is:
             out << '(' << e.text;
             for (const auto& arg : e.args) {
                 out << ' ';

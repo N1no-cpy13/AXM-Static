@@ -13,6 +13,7 @@
 struct EnumInfo {
     std::string name;
     std::vector<std::string> members;
+    std::vector<long long> values;  // the number behind each member
     int line;
 };
 
@@ -103,7 +104,8 @@ struct Expr {
         Index,   // args[0][args[1]]
         Method,  // args[0].text(args[1...])
         Text,    // "a {x} b": the pieces to join
-        Enum     // Color.RED: text is the position
+        Enum,    // Color.RED: text is its number
+        Is       // args[0] IS asked
     };
     Kind kind;
     std::string text;           // literal, name, operator, function, or method
@@ -111,6 +113,8 @@ struct Expr {
     int line;
     Type type = Type::Void;     // filled by the checker
     bool shared = false;        // Name of a SHARED variable, filled by the checker
+    bool builtin = false;       // Call of a built-in function, filled by the checker
+    Type asked = Type::Void;    // Is: the type after IS
 };
 
 struct Stmt;
@@ -143,6 +147,7 @@ struct Stmt {
 struct Param {
     Type type;
     std::string name;
+    ExprPtr value;  // the default, may be null
 };
 
 struct Task {
@@ -156,6 +161,7 @@ struct Task {
 struct Program {
     std::set<std::string> loads;  // @LOAD <name>
     std::vector<std::shared_ptr<const EnumInfo>> enums;
+    std::set<std::string> namespaces;
     std::vector<Task> tasks;
     Block statements;  // top-level code, run in order
 };

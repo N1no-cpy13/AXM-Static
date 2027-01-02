@@ -158,10 +158,11 @@ private:
         if (type == Type::Float64) return "d";
         if (type == Type::Bool) return "b";
         if (type == Type::Char) return "c";
-        if (type.isEnum()) {  // E, then the names: ERED,GREEN
+        if (type.isEnum()) {  // E, then number:name pairs: E0:RED,5:GREEN
             std::string names = "E";
-            for (const auto& member : type.enumeration->members)
-                names += (names.size() > 1 ? "," : "") + member;
+            const EnumInfo& info = *type.enumeration;
+            for (size_t i = 0; i < info.members.size(); ++i)
+                names += (i ? "," : "") + std::to_string(info.values[i]) + ":" + info.members[i];
             return names;
         }
         return "s";
@@ -192,7 +193,10 @@ private:
         return top.CreateAlloca(type, nullptr, name);
     }
 
+    bool globalsOnly = false;  // while a parameter default is evaluated
+
     Variable find(const std::string& name) {
+        if (globalsOnly) return globals.at(name);
         for (auto scope = scopes.rbegin(); scope != scopes.rend(); ++scope) {
             const auto it = scope->find(name);
             if (it != scope->end()) return it->second;
@@ -624,12 +628,15 @@ private:
         const Type type = e.args[0]->type;
         const std::string& op = e.text;
         Value* result;
-        if (type == Type::Str) {
+        const bool order = type.isList() && op != "==" && op != "!=";
+        if (type == Type::Str || order) {
             using P = llvm::CmpInst::Predicate;
             const P predicate = op == "==" ? P::ICMP_EQ : op == "!=" ? P::ICMP_NE
                                 : op == "<" ? P::ICMP_SLT : op == ">" ? P::ICMP_SGT
                                 : op == "<=" ? P::ICMP_SLE : P::ICMP_SGE;
-            result = builder.CreateICmp(predicate, compareText(a, b), builder.getInt32(0));
+            Value* compared = order ? runtime("axms_list_compare", builder.getInt32Ty(), {a, b})
+                                    : compareText(a, b);
+            result = builder.CreateICmp(predicate, compared, builder.getInt32(0));
         } else {
             Value* same = runtime("axms_equal", builder.getInt32Ty(),
                                   {a, b, constantText(describe(type))});
@@ -639,6 +646,106 @@ private:
         discard(*e.args[0], a);
         discard(*e.args[1], b);
         return result;
+    }
+
+    Value* isType(const Expr& e) {
+        const Expr& subject = *e.args[0];
+        Value* value = expression(subject);
+        const Type type = subject.type;
+        Value* result;
+        if (type.notNull() != e.asked.notNull())
+            result = builder.getInt1(false);
+        else if (type.nullable && !e.asked.nullable)
+            result = builder.CreateExtractValue(value, 0);
+        else
+            result = builder.getInt1(true);
+        discard(subject, value);
+        return result;
+    }
+
+    // a hidden variable, so an error inside the CUE still frees it
+    llvm::AllocaInst* keep(const std::string& name, Value* value, const Type& type) {
+        auto* slot = newSlot(typeOf(type), name);
+        builder.CreateStore(value, slot);
+        scopes.back()[name] = {slot, type};
+        return slot;
+    }
+
+    // MAP, FILTER, REDUCE over a copy of the list
+    Value* apply(const Expr& e) {
+        const Type listType = e.args[0]->type;
+        const Type item = listType.element();
+        const std::string& name = e.text;
+        const Task& task = *signatures.at(e.args[1]->text);
+        const Type result = task.returnType;
+
+        Value* source = owned(*e.args[0], listType);
+        scopes.emplace_back();
+        auto* input = keep("$input", source, listType);
+        llvm::AllocaInst* output;
+        if (name == "REDUCE") {
+            output = keep("$output", owned(*e.args[2], result), result);
+        } else {
+            const Type element = name == "MAP" ? result : item;
+            output = keep("$output",
+                          runtime("axms_list_new", builder.getPtrTy(),
+                                  {constantText(describe(element)), builder.getInt64(0)}),
+                          Type::listOf(element));
+        }
+        auto* counter = newSlot(builder.getInt64Ty(), "counter");
+        builder.CreateStore(builder.getInt64(0), counter);
+
+        BasicBlock* test = newBlock("apply");
+        BasicBlock* body = newBlock("applybody");
+        BasicBlock* end = newBlock("endapply");
+        builder.CreateBr(test);
+        builder.SetInsertPoint(test);
+        Value* length = runtime("axms_list_length", builder.getInt64Ty(),
+                                {builder.CreateLoad(builder.getPtrTy(), input)});
+        Value* i = builder.CreateLoad(builder.getInt64Ty(), counter);
+        builder.CreateCondBr(builder.CreateICmpSLT(i, length), body, end);
+
+        builder.SetInsertPoint(body);
+        Value* address = itemAddress(builder.CreateLoad(builder.getPtrTy(), input),
+                                     builder.CreateLoad(builder.getInt64Ty(), counter), e.line);
+        Value* current = builder.CreateLoad(typeOf(item), address);
+        std::vector<Value*> args;
+        if (name == "REDUCE") {  // the total now belongs to the CUE
+            args.push_back(builder.CreateLoad(typeOf(result), output));
+            builder.CreateStore(llvm::Constant::getNullValue(typeOf(result)), output);
+        }
+        args.push_back(clone(current, item));
+        Value* answer = builder.CreateCall(tasks.at(task.name), args);
+        check();
+        if (name == "REDUCE") {
+            builder.CreateStore(answer, output);
+        } else if (name == "MAP") {
+            Value* list = builder.CreateLoad(builder.getPtrTy(), output);
+            builder.CreateStore(answer,
+                                runtime("axms_list_push", builder.getPtrTy(), {list}));
+        } else {
+            BasicBlock* kept = newBlock("keep");
+            BasicBlock* next = newBlock("next");
+            builder.CreateCondBr(answer, kept, next);
+            builder.SetInsertPoint(kept);
+            Value* again = itemAddress(builder.CreateLoad(builder.getPtrTy(), input),
+                                       builder.CreateLoad(builder.getInt64Ty(), counter), e.line);
+            Value* copy = clone(builder.CreateLoad(typeOf(item), again), item);
+            Value* list = builder.CreateLoad(builder.getPtrTy(), output);
+            builder.CreateStore(copy, runtime("axms_list_push", builder.getPtrTy(), {list}));
+            builder.CreateBr(next);
+            builder.SetInsertPoint(next);
+        }
+        builder.CreateStore(builder.CreateAdd(builder.CreateLoad(builder.getInt64Ty(), counter),
+                                              builder.getInt64(1)),
+                            counter);
+        builder.CreateBr(test);
+
+        builder.SetInsertPoint(end);
+        Value* value = builder.CreateLoad(output->getAllocatedType(), output);
+        release(builder.CreateLoad(builder.getPtrTy(), input), listType);
+        scopes.pop_back();
+        return value;
     }
 
     void whileStatement(const Stmt& s) {
@@ -792,6 +899,7 @@ private:
                 return builder.getInt8(static_cast<uint8_t>(e.text[0]));
             case Expr::Kind::Str: return constantText(e.text);
             case Expr::Kind::Enum: return builder.getInt32(std::stoi(e.text));
+            case Expr::Kind::Is: return isType(e);
             case Expr::Kind::Bool: return builder.getInt1(e.text == "TRUE");
             case Expr::Kind::Name: {
                 const Variable v = find(e.text);
@@ -940,6 +1048,7 @@ private:
 
     Value* method(const Expr& e) {
         const Expr& source = *e.args[0];
+        if (e.text == "MAP" || e.text == "FILTER" || e.text == "REDUCE") return apply(e);
         Path path = prepare(source);
         Value* result;
         if (source.type == Type::Str) result = textMethod(e, path);
@@ -1056,6 +1165,13 @@ private:
     Value* dictMethod(const Expr& e, const Path& path) {
         if (e.text == "LEN")
             return runtime("axms_dict_length", builder.getInt64Ty(), {walk(path)});
+        if (e.text == "KEYS" || e.text == "VALUES")
+            return runtime(e.text == "KEYS" ? "axms_dict_keys" : "axms_dict_values",
+                           builder.getPtrTy(), {walk(path)});
+        if (e.text == "CLEAR") {
+            callRuntime("axms_dict_clear", {walk(path)});
+            return nullptr;
+        }
         const Expr& key = *e.args[1];
         Value* value = expression(key);
         Value* holder = walk(path);
@@ -1122,6 +1238,59 @@ private:
         Value* line = builder.getInt32(e.line);
         llvm::Type* real = builder.getDoubleTy();
         llvm::Type* wide = builder.getInt64Ty();
+
+        if (name == "TYPE") {
+            const Expr& subject = *e.args[0];
+            discard(subject, expression(subject));
+            return runtime("axms_str_copy", builder.getPtrTy(),
+                           {constantText(typeName(subject.type))});
+        }
+        if (name == "EXIT") {
+            Value* code = e.args.empty() ? builder.getInt64(0) : expression(*e.args[0]);
+            failIf(builder.CreateICmpUGT(code, builder.getInt64(255)), e.line,
+                   "EXIT() code must be 0 to 255");
+            callRuntime("axms_exit", {code});
+            builder.CreateUnreachable();
+            return nullptr;
+        }
+        if (name == "ASSERT") {
+            Value* condition = expression(*e.args[0]);
+            BasicBlock* broken = newBlock("broken");
+            BasicBlock* held = newBlock("held");
+            builder.CreateCondBr(condition, held, broken);
+            builder.SetInsertPoint(broken);
+            Value* message = e.args.size() == 2 ? expression(*e.args[1]) : constantText("");
+            callRuntime("axms_assert_failed", {line, message});
+            if (e.args.size() == 2) discard(*e.args[1], message);
+            raise();
+            builder.SetInsertPoint(held);
+            return nullptr;
+        }
+        if (name == "INPUT") {
+            Value* prompt = e.args.empty() ? constantText("") : expression(*e.args[0]);
+            Value* result = runtime("axms_input", builder.getPtrTy(), {prompt, line});
+            check();
+            if (!e.args.empty()) discard(*e.args[0], prompt);
+            return result;
+        }
+        if (name == "MATCH" || name == "FIND" || name == "GROUPS" || name == "REPLACE") {
+            std::vector<Value*> values;
+            for (const auto& arg : e.args) values.push_back(expression(*arg));
+            std::vector<Value*> args = values;
+            args.push_back(line);
+            const std::string function = name == "MATCH"    ? "axms_regex_match"
+                                         : name == "FIND"   ? "axms_regex_find"
+                                         : name == "GROUPS" ? "axms_regex_groups"
+                                                            : "axms_regex_replace";
+            Value* result = runtime(function,
+                                    name == "MATCH" ? builder.getInt32Ty()
+                                                    : static_cast<llvm::Type*>(builder.getPtrTy()),
+                                    args);
+            check();
+            if (name == "MATCH") result = builder.CreateICmpNE(result, builder.getInt32(0));
+            for (size_t i = 0; i < values.size(); ++i) discard(*e.args[i], values[i]);
+            return result;
+        }
 
         if (name == "SHUFFLE") {
             Path path = prepare(*e.args[0]);
@@ -1470,13 +1639,17 @@ private:
             return result;
         }
 
-        if (!signatures.count(e.text)) return builtin(e);
+        if (e.builtin) return builtin(e);
 
         // every argument is the callee's own copy
         const Task& task = *signatures.at(e.text);
         std::vector<Value*> args;
-        for (size_t i = 0; i < e.args.size(); ++i) {
-            args.push_back(owned(*e.args[i], task.params[i].type));
+        for (size_t i = 0; i < task.params.size(); ++i) {
+            const bool missing = i >= e.args.size();
+            globalsOnly = missing;
+            args.push_back(owned(missing ? *task.params[i].value : *e.args[i],
+                                 task.params[i].type));
+            globalsOnly = false;
             hold(args.back(), task.params[i].type);
         }
         for (Value* arg : args) unhold(arg);

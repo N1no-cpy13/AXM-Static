@@ -26,10 +26,10 @@ bool untyped(const Expr& e) {
     return (math || isBitOp(op)) && untyped(*e.args[0]) && untyped(*e.args[1]);
 }
 
-// FAIL("...") never continues
+// FAIL("...") and EXIT() never continue
 bool isFail(const Stmt& s) {
     return s.kind == Stmt::Kind::Expression && s.expr->kind == Expr::Kind::Call &&
-           s.expr->text == "FAIL";
+           (s.expr->text == "FAIL" || (s.expr->builtin && s.expr->text == "EXIT"));
 }
 
 // code after this block is not reached through it
@@ -60,6 +60,9 @@ public:
     void run(Program& program) {
         math = program.loads.count("math") > 0;
         random = program.loads.count("random") > 0;
+        system = program.loads.count("system") > 0;
+        regex = program.loads.count("regex") > 0;
+        spaces = program.namespaces;
         file = program.loads.count("file") > 0;
         for (const auto& info : program.enums) {
             if (isBuiltin(info->name))
@@ -69,7 +72,9 @@ public:
 
         // collect signatures first, so a task can be called before its definition
         for (const Task& t : program.tasks) {
-            if (t.name == "SLEEP" || t.name == "FAIL" || isBuiltin(t.name))
+            if (spaces.count(t.name))
+                fail(t.line, t.name + " is already the name of a NAMESPACE");
+            if (t.name == "SLEEP" || t.name == "FAIL" || t.name == "TYPE" || isBuiltin(t.name))
                 fail(t.line, t.name + " is built in");
             if (enumNames.count(t.name))
                 fail(t.line, t.name + " is already the name of an ENUM");
@@ -84,15 +89,26 @@ public:
         scopes.assign(1, {});
         for (StmtPtr& s : program.statements) {
             if (s->kind != Stmt::Kind::VarDecl || !(s->constant || s->shared)) continue;
+            const bool member = s->name.find('.') != std::string::npos;
             if (!fixed(*s->expr)) {
-                if (!s->shared) continue;  // an ordinary constant of the top-level code
-                fail(s->line, "SHARED '" + s->name + "' needs a start value that is known "
+                if (!s->shared && !member) continue;  // an ordinary top-level constant
+                fail(s->line, "'" + s->name + "' needs a start value that is known "
                               "without running the program");
             }
             s->global = true;
             statement(*s);
         }
         const Scope globals = scopes.front();
+
+        // defaults are checked once and evaluated at each call that needs them
+        for (Task& t : program.tasks)
+            for (Param& p : t.params) {
+                if (!p.value) continue;
+                if (!fixed(*p.value))
+                    fail(t.line, "the default of '" + p.name + "' must be known without "
+                                 "running the program");
+                expectType(*p.value, p.type, "default of '" + p.name + "'");
+            }
 
         for (Task& t : program.tasks) {
             current = &t;
@@ -120,7 +136,8 @@ private:
     std::vector<Scope> scopes;
     const Task* current = nullptr;
     int loops = 0;
-    bool math = false, random = false, file = false;  // @LOAD
+    bool math = false, random = false, file = false, system = false, regex = false;  // @LOAD
+    std::set<std::string> spaces;
     std::set<std::string> enumNames;
     Names checked;                    // nullable variables known to hold a value
     std::vector<std::string> killed;  // every time such knowledge was lost
@@ -166,12 +183,20 @@ private:
         static const std::set<std::string> inRandom = {
             "RANDOM", "RANDOM_FLOAT", "RANDOM_BOOL", "CHANCE",
             "CHOICE", "SAMPLE", "SHUFFLE", "SEED"};
+        static const std::set<std::string> inSystem = {"INPUT", "EXIT", "ASSERT"};
+        static const std::set<std::string> inRegex = {"MATCH", "FIND", "GROUPS", "REPLACE"};
+        if (inSystem.count(name)) return "system";
+        if (inRegex.count(name)) return "regex";
         if (fileFunctions().count(name)) return "file";
         return inMath.count(name) ? "math" : inRandom.count(name) ? "random" : nullptr;
     }
 
     bool loaded(const std::string& module) const {
-        return module == "math" ? math : module == "file" ? file : random;
+        return module == "math"     ? math
+               : module == "file"   ? file
+               : module == "system" ? system
+               : module == "regex"  ? regex
+                                    : random;
     }
 
     // a name that a loaded module owns
@@ -250,7 +275,7 @@ private:
     void declare(int line, const std::string& name, Type type,
                  bool constant = false, bool shared = false) {
         if (find(name)) fail(line, "variable '" + name + "' already exists");
-        if (isBuiltin(name) || enumNames.count(name))
+        if (isBuiltin(name) || enumNames.count(name) || spaces.count(name))
             fail(line, "'" + name + "' cannot be used as a variable name");
         scopes.back()[name] = {type, constant, shared};
         checked.erase(name);
@@ -315,6 +340,8 @@ private:
                 whenFalse.insert(af.begin(), af.end());
                 whenFalse.insert(bf.begin(), bf.end());
             }
+        } else if (e.kind == Expr::Kind::Is) {
+            if (e.args[0]->kind == Expr::Kind::Name) whenTrue.insert(e.args[0]->text);
         } else if (e.kind == Expr::Kind::Binary && (e.text == "==" || e.text == "!=")) {
             const Expr* name = e.args[0].get();
             const Expr* null = e.args[1].get();
@@ -529,6 +556,7 @@ private:
             case Expr::Kind::Str: return e.type = Type::Str;
             case Expr::Kind::Bool: return e.type = Type::Bool;
             case Expr::Kind::Enum: return e.type;
+            case Expr::Kind::Is: return e.type = isType(e);
             case Expr::Kind::Name: {
                 if (math && (e.text == "PI" || e.text == "E")) {
                     e.kind = Expr::Kind::Float;
@@ -627,10 +655,41 @@ private:
                                t == Type::Bool || t.isEnum());
     }
 
+    // MAP(f), FILTER(f), and REDUCE(f, start) take the name of a CUE
+    Type apply(Expr& e, const Type& source) {
+        const std::string& name = e.text;
+        const Type item = source.element();
+        const bool reduce = name == "REDUCE";
+        if (e.args.size() != (reduce ? 3u : 2u))
+            fail(e.line, "." + name + "() takes " + (reduce ? "a CUE and a start value"
+                                                            : "the name of a CUE"));
+        const Expr& given = *e.args[1];
+        const auto it = given.kind == Expr::Kind::Name ? tasks.find(given.text) : tasks.end();
+        if (it == tasks.end()) fail(e.line, "." + name + "() needs the name of a CUE");
+        const Task& task = *it->second;
+        const size_t wanted = reduce ? 2 : 1;
+        if (task.params.size() != wanted || task.params.back().type != item ||
+            task.returnType == Type::Void)
+            fail(e.line, "." + name + "() needs a CUE that takes " +
+                             (reduce ? "(the total, " + typeName(item) + ")" : typeName(item)) +
+                             " and returns a value");
+        if (name == "MAP") return Type::listOf(task.returnType);
+        if (name == "FILTER") {
+            if (task.returnType != Type::Bool) fail(e.line, "FILTER() needs a CUE that returns BOOL");
+            return source;
+        }
+        if (task.params[0].type != task.returnType)
+            fail(e.line, "REDUCE() needs the first parameter and the result to share a type");
+        expectType(*e.args[2], task.returnType, "start value of REDUCE()");
+        return task.returnType;
+    }
+
     Type method(Expr& e) {
         Expr& target = *e.args[0];
         const Type source = present(target);
         const std::string& name = e.text;
+        if (source.isList() && (name == "MAP" || name == "FILTER" || name == "REDUCE"))
+            return apply(e, source);
 
         std::vector<Type> params;
         Type result = Type::Void;
@@ -667,6 +726,9 @@ private:
             if (name == "LEN") result = integer;
             else if (name == "HAS") { params = {source.keyType()}; result = boolean; }
             else if (name == "REMOVE") { params = {source.keyType()}; changes = true; }
+            else if (name == "KEYS") result = Type::listOf(source.keyType());
+            else if (name == "VALUES") result = Type::listOf(source.element());
+            else if (name == "CLEAR") changes = true;
             else known = false;
         } else if (source == Type::Str) {
             if (name == "LEN") result = integer;
@@ -711,6 +773,32 @@ private:
     // the functions of @LOAD <math> and @LOAD <random>
     Type builtin(Expr& e, Type hint) {
         const std::string& name = e.text;
+        e.builtin = true;
+        const std::string module = moduleOf(name);
+        if (module == "system") {
+            if (name == "INPUT") {
+                if (e.args.size() > 1) fail(e.line, "INPUT() takes an optional prompt");
+                if (!e.args.empty()) expectType(*e.args[0], Type::Str, "INPUT() prompt");
+                return Type::Str;
+            }
+            if (name == "EXIT") {
+                if (e.args.size() > 1) fail(e.line, "EXIT() takes an optional code");
+                if (!e.args.empty()) expectType(*e.args[0], Type::Int64, "EXIT() code");
+                return Type::Void;
+            }
+            if (e.args.empty() || e.args.size() > 2)
+                fail(e.line, "ASSERT() takes a condition and an optional message");
+            expectType(*e.args[0], Type::Bool, "ASSERT() condition");
+            if (e.args.size() == 2) expectType(*e.args[1], Type::Str, "ASSERT() message");
+            return Type::Void;
+        }
+        if (module == "regex") {
+            count(e, name == "REPLACE" ? 3 : 2);
+            for (const auto& arg : e.args) expectType(*arg, Type::Str, name + "() value");
+            if (name == "MATCH") return Type::Bool;
+            if (name == "REPLACE") return Type::Str;
+            return Type::listOf(Type::Str);
+        }
         const auto entry = fileFunctions().find(name);
         if (entry != fileFunctions().end()) {
             const Signature& signature = entry->second;
@@ -882,7 +970,10 @@ private:
             fail(e.line, "'" + op + "' cannot mix " + pair + ", convert one side");
         const bool equality = op == "==" || op == "!=";
         if (left.isList() || left.isDict()) {
-            if (!equality) fail(e.line, "a LIST or DICT only works with == and !=");
+            if (!equality && !(compare && ordered(left)))
+                fail(e.line, compare && left.isList()
+                                 ? typeName(left) + " has no order, only == and !="
+                                 : std::string("a LIST or DICT cannot be used with '") + op + "'");
             return Type::Bool;
         }
         if (equality || (compare && (left == Type::Str || left == Type::Char)))
@@ -894,6 +985,21 @@ private:
         }
         if (!isNumber(left)) fail(e.line, "'" + op + "' needs numbers, got " + pair);
         return compare ? Type::Bool : left;
+    }
+
+    // a LIST can be ordered when its items can
+    static bool ordered(const Type& t) {
+        return t.isList() && (sortable(t.element()) ||
+                              (!t.element().nullable && ordered(t.element())));
+    }
+
+    // x IS INT: the type is fixed, only NULL is decided while running
+    Type isType(Expr& e) {
+        Expr& subject = *e.args[0];
+        const Type type = value(subject);
+        if (e.asked.nullable && !type.nullable && type == e.asked.notNull())
+            subject.type = type;
+        return Type::Bool;
     }
 
     Type nullTest(Expr& e) {
@@ -948,6 +1054,13 @@ private:
             return Type::Void;
         }
 
+        if (e.text == "TYPE") {
+            if (e.args.size() != 1) fail(e.line, "TYPE() takes 1 value");
+            value(*e.args[0]);
+            e.builtin = true;
+            return Type::Str;
+        }
+
         const auto it = tasks.find(e.text);
         if (it == tasks.end()) {
             if (const char* module = moduleOf(e.text)) {
@@ -958,9 +1071,15 @@ private:
             fail(e.line, "CUE '" + e.text + "' is not defined");
         }
         const Task& task = *it->second;
-        if (e.args.size() != task.params.size())
+        size_t required = 0;
+        while (required < task.params.size() && !task.params[required].value) ++required;
+        if (e.args.size() < required || e.args.size() > task.params.size())
             fail(e.line, "CUE '" + e.text + "' takes " +
-                             std::to_string(task.params.size()) + " value(s), got " +
+                             (required == task.params.size()
+                                  ? std::to_string(required)
+                                  : std::to_string(required) + " to " +
+                                        std::to_string(task.params.size())) +
+                             " value(s), got " +
                              std::to_string(e.args.size()));
         for (size_t i = 0; i < e.args.size(); ++i)
             expectType(*e.args[i], task.params[i].type,

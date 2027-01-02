@@ -1,6 +1,8 @@
 // src/parser.cpp  -  recursive descent parser
 #include "parser.hpp"
 
+#include <cstdint>
+#include <set>
 #include <unordered_map>
 
 #include "lexer.hpp"
@@ -19,22 +21,30 @@ bool isTypeToken(TokenKind k) { return k == TokenKind::TypeName; }
 
 using Enums = std::unordered_map<std::string, std::shared_ptr<const EnumInfo>>;
 
+// what each NAMESPACE declares
+using Spaces = std::unordered_map<std::string, std::set<std::string>>;
+
 class Parser {
 public:
-    Parser(const std::vector<Token>& tokens_, const Enums& enums_)
-        : tokens(tokens_), enums(enums_) {}
+    Parser(const std::vector<Token>& tokens_, const Enums& enums_, const Spaces& spaces_,
+           std::string space_ = "")
+        : tokens(tokens_), enums(enums_), spaces(spaces_), space(std::move(space_)) {}
 
     Program program() {
         Program result;
         while (check(TokenKind::KwLoad)) {
             const std::string name = cur().text;
-            if (name != "math" && name != "random" && name != "file")
-                fail("unknown module <" + name + ">, there are <math>, <random>, and <file>");
+            if (name != "math" && name != "random" && name != "file" &&
+                name != "system" && name != "regex")
+                fail("unknown module <" + name + ">, there are <math>, <random>, "
+                     "<file>, <system>, and <regex>");
             if (!result.loads.insert(name).second) fail("<" + name + "> is loaded twice");
             advance();
         }
         while (!check(TokenKind::EndOfFile)) {
-            if (check(TokenKind::KwEnum))
+            if (check(TokenKind::KwNamespace))
+                namespaceBlock(result);
+            else if (check(TokenKind::KwEnum))
                 result.enums.push_back(skipEnum());
             else if (check(TokenKind::KwShared))
                 result.statements.push_back(shared());
@@ -56,12 +66,83 @@ public:
 private:
     const std::vector<Token>& tokens;
     const Enums& enums;
+    const Spaces& spaces;
+    std::string space;           // the NAMESPACE being read, or empty
+    bool declaringMember = false;
     size_t pos = 0;
+
+    // inside a NAMESPACE its own names need no prefix
+    std::string qualify(const std::string& name) const {
+        const auto it = spaces.find(space);
+        return it != spaces.end() && it->second.count(name) ? space + "." + name : name;
+    }
+
+    // a parameter or local variable may not hide a name of its NAMESPACE
+    void local(const std::string& name) const {
+        if (qualify(name) != name)
+            fail("'" + name + "' already belongs to NAMESPACE " + space);
+    }
+
+    // NAMESPACE name { CUEs, ENUMs, constants, and SHARED variables }
+    void namespaceBlock(Program& result) {
+        advance();  // NAMESPACE
+        space = expect(TokenKind::Identifier, "a name after NAMESPACE").text;
+        result.namespaces.insert(space);
+        expect(TokenKind::LBrace, "'{'");
+        while (!match(TokenKind::RBrace)) {
+            if (check(TokenKind::KwEnum)) {
+                result.enums.push_back(skipEnum());
+            } else if (check(TokenKind::KwCue)) {
+                result.tasks.push_back(task());
+            } else {
+                const int line = cur().line;
+                declaringMember = true;
+                StmtPtr s = check(TokenKind::KwShared) ? shared() : statement();
+                declaringMember = false;
+                if (s->kind != Stmt::Kind::VarDecl || !(s->constant || s->shared))
+                    throw CompileError(line, "a NAMESPACE holds CUEs, ENUMs, constants, "
+                                             "and SHARED variables");
+                s->name = space + "." + s->name;
+                result.statements.push_back(std::move(s));
+            }
+        }
+        space.clear();
+    }
+
+    // the ENUM written at the current position, and how many tokens its name takes
+    std::shared_ptr<const EnumInfo> enumHere(size_t& length) const {
+        if (!check(TokenKind::Identifier)) return nullptr;
+        length = 1;
+        auto it = enums.find(qualify(cur().text));
+        if (it == enums.end() && spaces.count(cur().text) && next().kind == TokenKind::Dot &&
+            pos + 2 < tokens.size()) {
+            length = 3;
+            it = enums.find(cur().text + "." + tokens[pos + 2].text);
+        }
+        return it == enums.end() ? nullptr : it->second;
+    }
+
+    std::shared_ptr<const EnumInfo> takeEnum() {
+        size_t length = 0;
+        const auto info = enumHere(length);
+        if (info)
+            while (length--) advance();
+        return info;
+    }
+
+    // Color c = ...   (but Color.RED is a value)
+    bool atEnumDeclaration() const {
+        size_t length = 0;
+        if (!enumHere(length) || pos + length >= tokens.size()) return false;
+        const TokenKind after = tokens[pos + length].kind;
+        return after == TokenKind::Identifier || after == TokenKind::Bang ||
+               after == TokenKind::Question;
+    }
 
     // the names were collected before parsing, so only step over the definition
     std::shared_ptr<const EnumInfo> skipEnum() {
         advance();  // ENUM
-        const auto info = enums.at(cur().text);
+        const auto info = enums.at(qualify(cur().text));
         while (!match(TokenKind::RBrace)) advance();
         return info;
     }
@@ -77,9 +158,6 @@ private:
         return s;
     }
 
-    bool atEnumName() const {
-        return check(TokenKind::Identifier) && enums.count(cur().text) > 0;
-    }
 
     const Token& cur() const { return tokens[pos]; }
     const Token& next() const {
@@ -134,7 +212,7 @@ private:
     }
 
     Type scalarType() {
-        if (atEnumName()) return Type::enumOf(enums.at(advance().text));
+        if (const auto info = takeEnum()) return Type::enumOf(info);
         if (!check(TokenKind::TypeName))
             fail("expected a type (INT, FLOAT, BOOL, STR, ...), found " + found());
         return typeFromName(advance().text);
@@ -144,13 +222,19 @@ private:
         Task result;
         result.line = advance().line;  // CUE
         result.name = expect(TokenKind::Identifier, "CUE name").text;
+        if (!space.empty()) result.name = space + "." + result.name;
         expect(TokenKind::LParen, "'('");
         if (!check(TokenKind::RParen)) {
             do {
                 Param p;
                 p.type = type();
                 p.name = expect(TokenKind::Identifier, "parameter name").text;
-                result.params.push_back(p);
+                local(p.name);
+                if (match(TokenKind::Assign))
+                    p.value = expression();
+                else if (!result.params.empty() && result.params.back().value)
+                    fail("'" + p.name + "' needs a default, as the parameter before it has one");
+                result.params.push_back(std::move(p));
             } while (match(TokenKind::Comma));
         }
         expect(TokenKind::RParen, "')'");
@@ -203,14 +287,17 @@ private:
                 auto s = make(Stmt::Kind::For, line);
                 expect(TokenKind::LParen, "'(' after FOR");
                 s->name = expect(TokenKind::Identifier, "loop variable").text;
+                local(s->name);
                 expect(TokenKind::KwIn, "IN");
                 s->expr = expression();
                 if (match(TokenKind::DotDot)) {  // start..end
                     s->start = std::move(s->expr);
                     s->expr = expression();
                 }
-                if (match(TokenKind::KwIndex))
+                if (match(TokenKind::KwIndex)) {
                     s->indexName = expect(TokenKind::Identifier, "index variable").text;
+                    local(s->indexName);
+                }
                 expect(TokenKind::RParen, "')'");
                 s->body = block();
                 return s;
@@ -247,6 +334,8 @@ private:
                 fail("ENUM is only allowed at the top level");
             case TokenKind::KwShared:
                 fail("SHARED is only allowed at the top level");
+            case TokenKind::KwNamespace:
+                fail("NAMESPACE is only allowed at the top level");
             case TokenKind::KwLoad:
                 fail("@LOAD is only allowed at the start of the file");
             default:
@@ -261,16 +350,14 @@ private:
             fail("TASK was renamed to CUE");
 
         // INT x = 5, INT! x = 5, LIST(INT) x = []   (but INT(x) is a conversion)
-        const bool enumDecl =
-            atEnumName() && (next().kind == TokenKind::Identifier ||
-                             next().kind == TokenKind::Bang ||
-                             next().kind == TokenKind::Question);
-        if (enumDecl || check(TokenKind::KwList) || check(TokenKind::KwDict) ||
+        if (atEnumDeclaration() || check(TokenKind::KwList) || check(TokenKind::KwDict) ||
             (isTypeToken(cur().kind) && next().kind != TokenKind::LParen)) {
             auto s = make(Stmt::Kind::VarDecl, line);
             s->type = type();
             s->constant = match(TokenKind::Bang);
             s->name = expect(TokenKind::Identifier, "variable name").text;
+            if (!declaringMember) local(s->name);
+            declaringMember = false;
             expect(TokenKind::Assign, "'=' (a variable needs a start value)");
             s->expr = expression();
             endStatement();
@@ -349,6 +436,8 @@ private:
         s->name = expect(TokenKind::Identifier, "a name for the error message").text;
         expect(TokenKind::Comma, "',' then a name for the line number");
         s->indexName = expect(TokenKind::Identifier, "a name for the line number").text;
+        local(s->name);
+        local(s->indexName);
         expect(TokenKind::RParen, "')'");
         s->elseBody = block();
         return s;
@@ -426,7 +515,7 @@ private:
         try {
             std::vector<Token> inner = lex(code.substr(first));
             for (Token& t : inner) t.line = line;
-            return Parser(inner, enums).wholeExpression();
+            return Parser(inner, enums, spaces, space).wholeExpression();
         } catch (const CompileError& error) {
             throw CompileError(line, error.what());
         }
@@ -513,8 +602,29 @@ private:
         return left;
     }
 
+    // x IS INT, x IS NULL, x IS NOT NULL
+    ExprPtr isTest(ExprPtr left) {
+        const int line = advance().line;  // IS
+        const bool negated = match(TokenKind::KwNot);
+        if (check(TokenKind::KwNull)) {
+            advance();
+            auto test = makeExpr(Expr::Kind::Binary, negated ? "!=" : "==", line);
+            test->args.push_back(std::move(left));
+            test->args.push_back(makeExpr(Expr::Kind::Null, "NULL", line));
+            return test;
+        }
+        auto test = makeExpr(Expr::Kind::Is, "IS", line);
+        test->asked = type();
+        test->args.push_back(std::move(left));
+        if (!negated) return test;
+        auto inverse = makeExpr(Expr::Kind::Unary, "NOT", line);
+        inverse->args.push_back(std::move(test));
+        return inverse;
+    }
+
     ExprPtr comparison() {
         ExprPtr left = bitOr();
+        if (check(TokenKind::KwIs)) return isTest(std::move(left));
         if (atComparison()) {
             const Token& op = advance();
             left = binary(op, std::move(left), bitOr());
@@ -643,70 +753,122 @@ private:
 
         if (t.kind != TokenKind::Identifier && !isTypeToken(t.kind))
             fail("expected a value, found " + found());
-        advance();
 
-        const auto found = enums.find(t.text);
-        if (found != enums.end() && match(TokenKind::Dot)) {  // Color.RED
+        if (const auto info = takeEnum()) {  // Color.RED
+            expect(TokenKind::Dot, "'.' and a value of " + info->name);
             const std::string member =
-                expect(TokenKind::Identifier, "a value of " + t.text).text;
-            const auto& members = found->second->members;
-            for (size_t i = 0; i < members.size(); ++i)
-                if (members[i] == member) {
-                    auto value = makeExpr(Expr::Kind::Enum, std::to_string(i), t.line);
-                    value->type = Type::enumOf(found->second);
+                expect(TokenKind::Identifier, "a value of " + info->name).text;
+            for (size_t i = 0; i < info->members.size(); ++i)
+                if (info->members[i] == member) {
+                    auto value = makeExpr(Expr::Kind::Enum,
+                                          std::to_string(info->values[i]), t.line);
+                    value->type = Type::enumOf(info);
                     return value;
                 }
-            throw CompileError(t.line, "ENUM " + t.text + " has no value " + member);
+            throw CompileError(t.line, "ENUM " + info->name + " has no value " + member);
+        }
+
+        advance();
+        std::string name = qualify(t.text);
+        if (spaces.count(t.text) && match(TokenKind::Dot)) {  // geo.area
+            const std::string member =
+                expect(TokenKind::Identifier, "a name in NAMESPACE " + t.text).text;
+            if (!spaces.at(t.text).count(member))
+                throw CompileError(t.line, "NAMESPACE " + t.text + " has no '" + member + "'");
+            name = t.text + "." + member;
         }
 
         if (!check(TokenKind::LParen)) {
             if (isTypeToken(t.kind)) fail("expected '(' after " + t.text);
-            return makeExpr(Expr::Kind::Name, t.text, t.line);
+            return makeExpr(Expr::Kind::Name, name, t.line);
         }
 
         advance();  // (
-        auto call = makeExpr(Expr::Kind::Call, t.text, t.line);
+        auto call = makeExpr(Expr::Kind::Call, name, t.line);
         arguments(*call, TokenKind::RParen, "')'");
         return call;
     }
 };
 
-// every ENUM is known before parsing, so it can be used above its definition
-Enums collectEnums(const std::vector<Token>& tokens) {
-    Enums enums;
+// every ENUM and NAMESPACE member is known before parsing, so it can be used early
+void collect(const std::vector<Token>& tokens, Enums& enums, Spaces& spaces) {
     size_t i = 0;
     const auto expect = [&](TokenKind kind, const char* what) -> const Token& {
         if (tokens[i].kind != kind)
             throw CompileError(tokens[i].line, std::string("expected ") + what);
         return tokens[i++];
     };
-    while (i < tokens.size()) {
-        if (tokens[i].kind != TokenKind::KwEnum) {
+    std::string space;
+    int braces = 0, parens = 0;  // inside the NAMESPACE
+    while (tokens[i].kind != TokenKind::EndOfFile) {
+        const TokenKind kind = tokens[i].kind;
+        const bool member = !space.empty() && braces == 1 && parens == 0;
+        if (kind == TokenKind::KwNamespace && space.empty()) {
             ++i;
-            continue;
+            space = expect(TokenKind::Identifier, "a name after NAMESPACE").text;
+            spaces[space];
+            braces = parens = 0;
+        } else if (kind == TokenKind::KwEnum) {
+            auto info = std::make_shared<EnumInfo>();
+            info->line = tokens[i++].line;
+            info->name = expect(TokenKind::Identifier, "a name after ENUM").text;
+            if (!space.empty()) {
+                spaces[space].insert(info->name);
+                info->name = space + "." + info->name;
+            }
+            expect(TokenKind::LBrace, "'{' after the ENUM name");
+            long long next = 0;
+            do {
+                if (tokens[i].kind == TokenKind::RBrace && !info->members.empty()) break;
+                const Token& name = expect(TokenKind::Identifier, "a name inside ENUM { }");
+                if (tokens[i].kind == TokenKind::Assign) {  // RED = 5
+                    ++i;
+                    const bool negative = tokens[i].kind == TokenKind::Minus;
+                    if (negative) ++i;
+                    const Token& number =
+                        expect(TokenKind::IntLiteral, "an integer after '='");
+                    if (number.text.size() > 10)
+                        throw CompileError(number.line, "the ENUM value is too large");
+                    next = std::stoll(number.text) * (negative ? -1 : 1);
+                }
+                if (next > INT32_MAX || next < INT32_MIN)
+                    throw CompileError(name.line, "the ENUM value is too large");
+                for (size_t k = 0; k < info->members.size(); ++k) {
+                    if (info->members[k] == name.text)
+                        throw CompileError(name.line, name.text + " is listed twice");
+                    if (info->values[k] == next)
+                        throw CompileError(name.line, name.text + " and " + info->members[k] +
+                                                          " have the same value");
+                }
+                info->members.push_back(name.text);
+                info->values.push_back(next++);
+            } while (tokens[i].kind == TokenKind::Comma && ++i);
+            expect(TokenKind::RBrace, "',' or '}' in ENUM");
+            if (!enums.emplace(info->name, info).second)
+                throw CompileError(info->line, "ENUM " + info->name + " is defined twice");
+        } else {
+            if (!space.empty()) {
+                if (member && kind == TokenKind::KwCue &&
+                    tokens[i + 1].kind == TokenKind::Identifier)
+                    spaces[space].insert(tokens[i + 1].text);
+                if (member && kind == TokenKind::Identifier &&
+                    tokens[i + 1].kind == TokenKind::Assign)
+                    spaces[space].insert(tokens[i].text);
+                if (kind == TokenKind::LParen) ++parens;
+                if (kind == TokenKind::RParen) --parens;
+                if (kind == TokenKind::LBrace) ++braces;
+                if (kind == TokenKind::RBrace && --braces == 0) space.clear();
+            }
+            ++i;
         }
-        auto info = std::make_shared<EnumInfo>();
-        info->line = tokens[i++].line;
-        info->name = expect(TokenKind::Identifier, "a name after ENUM").text;
-        expect(TokenKind::LBrace, "'{' after the ENUM name");
-        do {
-            if (tokens[i].kind == TokenKind::RBrace && !info->members.empty()) break;
-            const Token& member = expect(TokenKind::Identifier, "a name inside ENUM { }");
-            for (const auto& other : info->members)
-                if (other == member.text)
-                    throw CompileError(member.line, member.text + " is listed twice");
-            info->members.push_back(member.text);
-        } while (tokens[i].kind == TokenKind::Comma && ++i);
-        expect(TokenKind::RBrace, "',' or '}' in ENUM");
-        if (!enums.emplace(info->name, info).second)
-            throw CompileError(info->line, "ENUM " + info->name + " is defined twice");
     }
-    return enums;
 }
 
 }  // namespace
 
 Program parse(const std::vector<Token>& tokens) {
-    const Enums enums = collectEnums(tokens);
-    return Parser(tokens, enums).program();
+    Enums enums;
+    Spaces spaces;
+    collect(tokens, enums, spaces);
+    return Parser(tokens, enums, spaces).program();
 }

@@ -12,7 +12,7 @@ const char* tokenName(TokenKind kind) {
         "CUE", "RETURN", "IF", "ELIF", "ELSE", "WHILE", "FOR", "IN",
         "BREAK", "CONTINUE", "SAY", "AND", "OR", "NOT",
         "TRUE", "FALSE", "TYPE", "VOID",
-        "SWITCH", "CASE", "DEFAULT", "LIST", "NULL", "DICT", "INDEX", "ATTEMPT", "OTHERWISE", "ENUM", "@LOAD", "SHARED",
+        "SWITCH", "CASE", "DEFAULT", "LIST", "NULL", "DICT", "INDEX", "ATTEMPT", "OTHERWISE", "ENUM", "@LOAD", "SHARED", "NAMESPACE", "IS",
         "+", "-", "*", "/", "%",
         "&", "|", "^", "~", "<<", ">>",
         "=", "+=", "-=", "*=", "/=", "%=",
@@ -39,6 +39,7 @@ const std::unordered_map<std::string, TokenKind> KEYWORDS = {
     {"LIST", TokenKind::KwList},     {"NULL", TokenKind::KwNull},
     {"DICT", TokenKind::KwDict},     {"ENUM", TokenKind::KwEnum},
     {"SHARED", TokenKind::KwShared},
+    {"NAMESPACE", TokenKind::KwNamespace}, {"IS", TokenKind::KwIs},
     {"INDEX", TokenKind::KwIndex},
     {"ATTEMPT", TokenKind::KwAttempt}, {"OTHERWISE", TokenKind::KwOtherwise},
     {"AND", TokenKind::KwAnd},       {"OR", TokenKind::KwOr},
@@ -231,6 +232,7 @@ private:
                 ++pos;
                 if (e == 'n') c = '\n';
                 else if (e == 't') c = '\t';
+                else if (e == 'r') c = '\r';
                 else if (e == '\\' || e == '"' || e == '\'') c = e;
                 else fail("unknown escape in string");
             }

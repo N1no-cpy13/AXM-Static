@@ -1,0 +1,22 @@
+// NAMESPACE
+NAMESPACE geo {
+    ENUM Shape { SQUARE, CIRCLE }
+    INT! SIDE = 3;
+    SHARED INT made = 0;
+    SHARED LIST(STR) history = [];
+
+    CUE area(Shape shape, INT size = SIDE) -> INT {
+        made++;
+        history.PUSH("{shape}");
+        IF (shape == Shape.SQUARE) { RETURN size * size; }
+        RETURN 3 * size * size;
+    }
+
+    CUE twice(INT size) -> INT { RETURN area(Shape.SQUARE, size) * 2; }
+}
+
+geo.Shape s = geo.Shape.CIRCLE;
+SAY(geo.area(s), geo.area(geo.Shape.SQUARE, 5), geo.twice(2));
+geo.history.PUSH("manual");
+geo.made += 10;
+SAY(geo.made, geo.SIDE, geo.history, "side = {geo.SIDE}");
