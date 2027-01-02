@@ -22,7 +22,8 @@ bool untyped(const Expr& e) {
     if (e.kind == Expr::Kind::Unary) return (e.text == "-" || e.text == "~") && untyped(*e.args[0]);
     if (e.kind != Expr::Kind::Binary) return false;
     const std::string& op = e.text;
-    const bool math = op == "+" || op == "-" || op == "*" || op == "/" || op == "%";
+    const bool math = op == "+" || op == "-" || op == "*" || op == "/" || op == "%" ||
+                      op == "**";
     return (math || isBitOp(op)) && untyped(*e.args[0]) && untyped(*e.args[1]);
 }
 
@@ -217,7 +218,7 @@ private:
         if (e.kind == Expr::Kind::Binary) {
             const std::string& op = e.text;
             const bool numeric = op == "+" || op == "-" || op == "*" || op == "/" ||
-                                 op == "%" || isBitOp(op);
+                                 op == "%" || op == "**" || isBitOp(op);
             return numeric && flexible(*e.args[0]) && flexible(*e.args[1]);
         }
         return untyped(e);
@@ -448,9 +449,13 @@ private:
                                                 : s.type;
                 if (!each && !s.indexName.empty())
                     fail(s.line, "INDEX only works when FOR runs over a LIST, DICT, or STR");
+                if (!s.valueName.empty() && !s.type.isDict())
+                    fail(s.line, "FOR (key, value IN ...) needs a DICT, got " + typeName(s.type));
+                if (s.stride) expectType(*s.stride, Type::Int64, "STEP");
                 loop([&] {
                     scopes.emplace_back();
                     declare(s.line, s.name, item);
+                    if (!s.valueName.empty()) declare(s.line, s.valueName, s.type.element());
                     if (!s.indexName.empty()) declare(s.line, s.indexName, Type::Int64);
                     block(s.body);
                     popScope();
@@ -474,14 +479,18 @@ private:
                 std::set<std::string> seen;
                 for (StmtPtr& c : s.body) {
                     checked = before;
-                    expectType(*c->expr, subject, "CASE value");
-                    const Expr* v = c->expr.get();
+                    std::vector<Expr*> values{c->expr.get()};
+                    for (const auto& more : c->values) values.push_back(more.get());
+                    for (Expr* value : values) {
+                    expectType(*value, subject, "CASE value");
+                    const Expr* v = value;
                     const bool minus = v->kind == Expr::Kind::Unary && v->text == "-";
                     if (minus) v = v->args[0].get();
                     if ((v->kind == Expr::Kind::Int || v->kind == Expr::Kind::Char ||
                          v->kind == Expr::Kind::Str || v->kind == Expr::Kind::Enum) &&
                         !seen.insert((minus ? "-" : "+") + v->text).second)
                         fail(c->line, "this CASE value was already used, it can never run");
+                    }
                     branch(c->body);
                 }
                 checked = before;
@@ -778,6 +787,14 @@ private:
             else if (name == "INSERT") { params = {integer, item}; changes = true; }
             else if (name == "REMOVE") { params = {integer}; changes = true; }
             else if (name == "SLICE") { params = {integer, integer}; result = source; }
+            else if (name == "SUM") {
+                if (!isNumber(item)) fail(e.line, "SUM() needs numbers, not " + typeName(source));
+                result = item;
+            } else if (is({"MIN", "MAX"})) {
+                if (!sortable(item))
+                    fail(e.line, name + "() does not work on " + typeName(source));
+                result = item;
+            }
             else if (is({"REVERSE", "CLEAR"})) changes = true;
             else if (name == "EXTEND") { params = {source}; changes = true; }
             else if (name == "SORT") {
@@ -800,7 +817,12 @@ private:
         } else if (source == Type::Str) {
             if (name == "LEN") result = integer;
             else if (is({"HAS", "STARTS_WITH", "ENDS_WITH"})) { params = {text}; result = boolean; }
+            else if (name == "FIND" && e.args.size() == 3) {  // FIND(part, start)
+                params = {text, integer};
+                result = integer;
+            }
             else if (is({"FIND", "COUNT"})) { params = {text}; result = integer; }
+            else if (is({"PAD_LEFT", "PAD_RIGHT"})) { params = {integer, text}; result = text; }
             else if (name == "SLICE") { params = {integer, integer}; result = text; }
             else if (name == "SPLIT") { params = {text}; result = Type::listOf(text); }
             else if (name == "REPLACE") { params = {text, text}; result = text; }
@@ -988,8 +1010,24 @@ private:
         return type;
     }
 
+    // a ?? b: a may be NULL, b replaces it; b is only run in that case
+    Type coalesce(Expr& e, Type hint) {
+        Expr& a = *e.args[0];
+        Expr& b = *e.args[1];
+        if (a.kind == Expr::Kind::Null) fail(e.line, "'?\?' needs a value on the left, not NULL");
+        const Type left = value(a, hint.notNull() == Type::Void ? hint : hint.orNull());
+        const Names before = checked;
+        const Type right = value(b, left.notNull());
+        checked = before;
+        if (right.notNull() != left.notNull())
+            fail(e.line, "'?\?' needs the same type on both sides, got " + typeName(left) +
+                             " and " + typeName(right));
+        return right.nullable && left.nullable ? left : left.notNull();
+    }
+
     Type binary(Expr& e, Type hint) {
         const std::string& op = e.text;
+        if (op == "??") return coalesce(e, hint);
         const bool logic = op == "AND" || op == "OR";
         const bool compare = op == "==" || op == "!=" || op == "<" || op == ">" ||
                              op == "<=" || op == ">=";
@@ -1081,6 +1119,37 @@ private:
         return Type::Bool;
     }
 
+    // f(1, c: 3): values without a name come first, in order
+    Type namedCall(Expr& e, const Task& task) {
+        std::vector<bool> given(task.params.size(), false);
+        bool naming = false;
+        e.slots.clear();
+        for (size_t i = 0; i < e.args.size(); ++i) {
+            size_t slot = i;
+            if (!e.names[i].empty()) {
+                naming = true;
+                slot = 0;
+                while (slot < task.params.size() && task.params[slot].name != e.names[i]) ++slot;
+                if (slot == task.params.size())
+                    fail(e.line, "CUE '" + e.text + "' has no parameter '" + e.names[i] + "'");
+            } else if (naming) {
+                fail(e.line, "a value without a name cannot follow a named one");
+            } else if (i >= task.params.size()) {
+                fail(e.line, "CUE '" + e.text + "' got too many values");
+            }
+            if (given[slot])
+                fail(e.line, "parameter '" + task.params[slot].name + "' is given twice");
+            given[slot] = true;
+            e.slots.push_back(slot);
+            expectType(*e.args[i], task.params[slot].type,
+                       "parameter '" + task.params[slot].name + "'");
+        }
+        for (size_t i = 0; i < task.params.size(); ++i)
+            if (!given[i] && !task.params[i].value)
+                fail(e.line, "CUE '" + e.text + "' needs a value for '" + task.params[i].name + "'");
+        return task.returnType;
+    }
+
     Type call(Expr& e, Type hint) {
         const Type target = typeFromName(e.text);
         if (target == Type::Str) {  // STR(x)
@@ -1137,6 +1206,10 @@ private:
         }
 
         const auto it = tasks.find(e.text);
+        bool named = false;
+        for (const std::string& name : e.names) named = named || !name.empty();
+        if (named && it == tasks.end())
+            fail(e.line, "names such as 'a: 1' only work with your own CUEs, not " + e.text + "()");
         if (it == tasks.end()) {
             if (const char* module = moduleOf(e.text)) {
                 if (!loaded(module))
@@ -1146,6 +1219,7 @@ private:
             fail(e.line, "CUE '" + e.text + "' is not defined");
         }
         const Task& task = *it->second;
+        if (named) return namedCall(e, task);
         size_t required = 0;
         while (required < task.params.size() && !task.params[required].value) ++required;
         if (e.args.size() < required || e.args.size() > task.params.size())

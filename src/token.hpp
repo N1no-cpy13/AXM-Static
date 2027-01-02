@@ -11,7 +11,7 @@ enum class TokenKind {
     KwTrue, KwFalse, TypeName, KwVoid,
     KwSwitch, KwCase, KwDefault, KwList, KwNull, KwDict, KwIndex, KwAttempt, KwOtherwise, KwEnum, KwLoad, KwShared, KwNamespace, KwIs,
     // operators and punctuation
-    Plus, Minus, Star, Slash, Percent,
+    Plus, Minus, Star, Slash, Percent, StarStar, QuestionQuestion,
     Amp, Pipe, Caret, Tilde, ShiftLeft, ShiftRight,
     Assign, PlusAssign, MinusAssign, StarAssign, SlashAssign, PercentAssign,
     AmpAssign, PipeAssign, CaretAssign, ShiftLeftAssign, ShiftRightAssign,

@@ -1,0 +1,58 @@
+// functions: parameters, return values, default and named arguments, recursion
+// The last call is expected to stop the program with a recursion error.
+
+INT! STEP_SIZE = 5;
+
+CUE factorial(INT n) -> INT {
+    IF (n <= 1) { RETURN 1; }
+    RETURN n * factorial(n - 1);
+}
+CUE average(FLOAT a, FLOAT b) -> FLOAT { RETURN (a + b) / 2.0; }
+CUE print_value(STR label, INT value) { SAY(label, value); }
+CUE add(INT a, INT b = STEP_SIZE, INT c = STEP_SIZE * 2) -> INT { RETURN a + b + c; }
+CUE box(INT width, INT height = 2, STR fill = "#") -> STR {
+    RETURN "{width}x{height}{fill}";
+}
+CUE count_to(INT top) -> INT {
+    INT i = 0;
+    WHILE (TRUE) {
+        i++;
+        IF (i == top) { RETURN i; }
+    }
+}
+CUE total(INT n) -> INT {
+    IF (n == 0) { RETURN 0; }
+    RETURN n + total(n - 1);
+}
+CUE forever(INT n) -> INT {
+    STR kept = "level " + STR(n);
+    RETURN forever(n + 1);
+}
+
+CUE test_calls() {
+    SAY("factorial = {factorial(5)}");
+    SAY("average = {average(4.0, 7.0)}");
+    print_value("value:", 42);
+}
+
+CUE test_default_and_named_arguments() {
+    SAY(add(1), add(1, 2), add(1, 2, 3));
+    SAY(box(1), box(1, fill: "*"), box(height: 5, width: 3), box(4, 6, "."));
+}
+
+CUE test_return_inside_endless_loop() {
+    SAY(count_to(3) + 1);
+}
+
+CUE test_recursion_limit() {
+    SAY(total(10000));
+    ATTEMPT { SAY(forever(0)); }
+    OTHERWISE (message, line) { SAY(message); }
+    SAY(total(100));
+}
+
+test_calls();
+test_default_and_named_arguments();
+test_return_inside_endless_loop();
+test_recursion_limit();
+SAY(forever(0));

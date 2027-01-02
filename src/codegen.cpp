@@ -408,10 +408,12 @@ private:
                 // evaluate everything first: a called CUE may print too
                 std::vector<Value*> values;
                 for (const auto& part : s.parts) values.push_back(expression(*part));
-                callRuntime("axms_begin", {});
+                // SAY writes a whole line with the prefix; PRINT and EPRINT just the values
+                if (s.op == "SAY") callRuntime("axms_begin", {});
+                if (s.op == "EPRINT") callRuntime("axms_to_stderr", {});
                 for (size_t i = 0; i < values.size(); ++i)
                     print(values[i], s.parts[i]->type);
-                callRuntime("axms_end", {});
+                callRuntime(s.op == "SAY" ? "axms_end" : "axms_print_end", {});
                 for (size_t i = 0; i < values.size(); ++i) discard(*s.parts[i], values[i]);
                 break;
             }
@@ -606,17 +608,23 @@ private:
 
         for (const auto& c : s.body) {
             BasicBlock* body = newBlock("case");
-            BasicBlock* next = newBlock("nextcase");
-            Value* wanted = expression(*c->expr);
-            Value* subject = builder.CreateLoad(typeOf(type), holder);
-            Value* same;
-            if (type == Type::Str) {
-                same = builder.CreateICmpEQ(compareText(subject, wanted), builder.getInt32(0));
-                discard(*c->expr, wanted);
-            } else {
-                same = builder.CreateICmpEQ(subject, wanted);
+            std::vector<const Expr*> values{c->expr.get()};
+            for (const auto& more : c->values) values.push_back(more.get());
+            BasicBlock* next = nullptr;
+            for (const Expr* one : values) {
+                if (next) builder.SetInsertPoint(next);
+                next = newBlock("nextcase");
+                Value* wanted = expression(*one);
+                Value* subject = builder.CreateLoad(typeOf(type), holder);
+                Value* same;
+                if (type == Type::Str) {
+                    same = builder.CreateICmpEQ(compareText(subject, wanted), builder.getInt32(0));
+                    discard(*one, wanted);
+                } else {
+                    same = builder.CreateICmpEQ(subject, wanted);
+                }
+                builder.CreateCondBr(same, body, next);
             }
-            builder.CreateCondBr(same, body, next);
             builder.SetInsertPoint(body);
             block(c->body);
             if (!terminated()) builder.CreateBr(end);
@@ -784,6 +792,11 @@ private:
         // both evaluated once
         Value* first = s.start ? expression(*s.start) : builder.getInt64(0);
         Value* limit = expression(*s.expr);
+        Value* stride = builder.getInt64(1);
+        if (s.stride) {
+            stride = expression(*s.stride);
+            failIf(builder.CreateICmpEQ(stride, builder.getInt64(0)), s.line, "STEP cannot be 0");
+        }
         // hidden counter: assigning to the loop variable cannot break the loop
         auto* counter = newSlot(builder.getInt64Ty(), "counter");
         auto* variable = newSlot(builder.getInt64Ty(), s.name);
@@ -797,7 +810,11 @@ private:
 
         builder.SetInsertPoint(test);
         Value* i = builder.CreateLoad(builder.getInt64Ty(), counter);
-        builder.CreateCondBr(builder.CreateICmpSLT(i, limit), body, end);
+        Value* more = builder.CreateICmpSLT(i, limit);
+        if (s.stride)  // a negative STEP counts down
+            more = builder.CreateSelect(builder.CreateICmpSGT(stride, builder.getInt64(0)), more,
+                                        builder.CreateICmpSGT(i, limit));
+        builder.CreateCondBr(more, body, end);
 
         builder.SetInsertPoint(body);
         builder.CreateStore(builder.CreateLoad(builder.getInt64Ty(), counter), variable);
@@ -811,8 +828,11 @@ private:
 
         builder.SetInsertPoint(step);
         Value* current = builder.CreateLoad(builder.getInt64Ty(), counter);
-        builder.CreateStore(builder.CreateAdd(current, builder.getInt64(1)), counter);
-        builder.CreateBr(test);
+        // stepping past the largest or smallest INT also ends the loop
+        Value* pair = builder.CreateBinaryIntrinsic(llvm::Intrinsic::sadd_with_overflow,
+                                                    current, stride);
+        builder.CreateStore(builder.CreateExtractValue(pair, 0), counter);
+        builder.CreateCondBr(builder.CreateExtractValue(pair, 1), end, test);
 
         builder.SetInsertPoint(end);
     }
@@ -823,12 +843,18 @@ private:
         Type item;
         Type listType = s.type;
         Value* list;
+        Value* pairs = nullptr;  // FOR (k, v IN dict) reads the values from a copy
         if (s.type.isDict()) {  // a list of the keys
             item = s.type.keyType();
             listType = Type::listOf(item);
-            Value* dict = expression(*s.expr);
-            list = runtime("axms_dict_keys", builder.getPtrTy(), {dict});
-            discard(*s.expr, dict);
+            if (!s.valueName.empty()) {
+                pairs = owned(*s.expr, s.type);
+                list = runtime("axms_dict_keys", builder.getPtrTy(), {pairs});
+            } else {
+                Value* dict = expression(*s.expr);
+                list = runtime("axms_dict_keys", builder.getPtrTy(), {dict});
+                discard(*s.expr, dict);
+            }
         } else if (s.type == Type::Str) {  // a list of the characters
             item = Type::Char;
             listType = Type::listOf(item);
@@ -845,6 +871,8 @@ private:
         auto* holder = newSlot(builder.getPtrTy(), "each");
         builder.CreateStore(list, holder);
         scopes.back()["$each"] = {holder, listType};  // freed on RETURN too
+        llvm::AllocaInst* source = nullptr;
+        if (pairs) source = keep("$pairs", pairs, s.type);
 
         auto* counter = newSlot(builder.getInt64Ty(), "counter");
         auto* variable = newSlot(typeOf(item), s.name);
@@ -871,6 +899,16 @@ private:
                             variable);
         scopes.emplace_back();
         scopes.back()[s.name] = {variable, item};
+        if (pairs) {
+            const Type valueType = s.type.element();
+            Value* key = builder.CreateLoad(typeOf(item), variable);
+            Value* found = dictFind(builder.CreateLoad(builder.getPtrTy(), source), key, item,
+                                    s.line);
+            auto* slot = newSlot(typeOf(valueType), s.valueName);
+            builder.CreateStore(clone(builder.CreateLoad(typeOf(valueType), found), valueType),
+                                slot);
+            scopes.back()[s.valueName] = {slot, valueType};
+        }
         if (!s.indexName.empty()) {  // a copy of the hidden counter
             auto* position = newSlot(builder.getInt64Ty(), s.indexName);
             builder.CreateStore(builder.CreateLoad(builder.getInt64Ty(), counter), position);
@@ -1080,8 +1118,11 @@ private:
         const std::string& name = e.text;
         std::string function = "axms_str_";
         for (char c : name) function += static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
+        const bool from = name == "FIND" && e.args.size() == 3;
+        if (from) function = "axms_str_find_from";
         const bool fails = name == "SLICE" || name == "SPLIT" || name == "REPLACE" ||
-                           name == "REPEAT" || name == "COUNT";
+                           name == "REPEAT" || name == "COUNT" || name == "PAD_LEFT" ||
+                           name == "PAD_RIGHT" || from;
         if (fails) args.push_back(builder.getInt32(e.line));
 
         const bool boolean = name == "HAS" || name == "STARTS_WITH" || name == "ENDS_WITH";
@@ -1153,6 +1194,16 @@ private:
                                     {walk(path), start, end, line});
             check();
             return result;
+        }
+        if (name == "SUM" || name == "MIN" || name == "MAX") {
+            auto* out = newSlot(typeOf(item), "result");
+            if (name == "SUM")
+                callRuntime("axms_list_sum", {walk(path), out, line});
+            else
+                callRuntime("axms_list_extreme",
+                            {walk(path), out, builder.getInt32(name == "MAX"), line});
+            check();
+            return builder.CreateLoad(typeOf(item), out);
         }
         if (name == "EXTEND") {
             Value* other = expression(*e.args[1]);
@@ -1449,8 +1500,40 @@ private:
                           e.type, e.line);
     }
 
+    // a ?? b: the result is a new value that the receiver owns
+    Value* coalesce(const Expr& e) {
+        const Expr& a = *e.args[0];
+        if (!a.type.nullable) return owned(a, e.type);
+        Value* left = expression(a);
+        if (temporary(a)) unhold(left);  // handed over to the result, or empty
+
+        BasicBlock* some = newBlock("some");
+        BasicBlock* none = newBlock("none");
+        BasicBlock* end = newBlock("endcoalesce");
+        builder.CreateCondBr(builder.CreateExtractValue(left, 0), some, none);
+
+        builder.SetInsertPoint(some);
+        Value* inner = builder.CreateExtractValue(left, 1);
+        if (!temporary(a)) inner = clone(inner, a.type.notNull());
+        if (e.type.nullable) inner = temporary(a) ? left : builder.CreateInsertValue(left, inner, 1);
+        BasicBlock* someEnd = builder.GetInsertBlock();
+        builder.CreateBr(end);
+
+        builder.SetInsertPoint(none);
+        Value* other = owned(*e.args[1], e.type);
+        BasicBlock* noneEnd = builder.GetInsertBlock();
+        builder.CreateBr(end);
+
+        builder.SetInsertPoint(end);
+        llvm::PHINode* result = builder.CreatePHI(typeOf(e.type), 2);
+        result->addIncoming(inner, someEnd);
+        result->addIncoming(other, noneEnd);
+        return result;
+    }
+
     Value* binary(const Expr& e) {
         const std::string& op = e.text;
+        if (op == "??") return coalesce(e);
         if (op == "AND" || op == "OR") return logic(e);
         if (e.args[0]->kind == Expr::Kind::Null || e.args[1]->kind == Expr::Kind::Null)
             return nullTest(e);
@@ -1511,6 +1594,7 @@ private:
             return isUnsigned(type) ? builder.CreateLShr(a, b) : builder.CreateAShr(a, b);
         }
         if (isFloating(type)) {
+            if (op == "**") return builder.CreateBinaryIntrinsic(llvm::Intrinsic::pow, a, b);
             if (op == "+") return builder.CreateFAdd(a, b);
             if (op == "-") return builder.CreateFSub(a, b);
             if (op == "*") return builder.CreateFMul(a, b);
@@ -1520,6 +1604,17 @@ private:
         }
 
         const bool u = isUnsigned(type);
+        if (op == "**") {
+            const auto widen = [&](Value* x) {
+                return u ? builder.CreateZExt(x, builder.getInt64Ty())
+                         : builder.CreateSExt(x, builder.getInt64Ty());
+            };
+            Value* result = runtime("axms_pow_int", builder.getInt64Ty(),
+                                    {widen(a), widen(b), largest(type),
+                                     builder.getInt32(!u), builder.getInt32(line)});
+            check();
+            return builder.CreateTrunc(result, a->getType());
+        }
         const std::string overflowed = std::string(typeName(type)) + " overflow";
         if (op == "/" || op == "%") {
             failIf(builder.CreateICmpEQ(b, llvm::ConstantInt::get(b->getType(), 0)),
@@ -1683,14 +1778,19 @@ private:
 
         // every argument is the callee's own copy
         const Task& task = *signatures.at(e.text);
-        std::vector<Value*> args;
+        std::vector<Value*> args(task.params.size(), nullptr);
+        // the values as written, then the defaults for the parameters left over
+        for (size_t j = 0; j < e.args.size(); ++j) {
+            const size_t i = e.slots.empty() ? j : e.slots[j];
+            args[i] = owned(*e.args[j], task.params[i].type);
+            hold(args[i], task.params[i].type);
+        }
         for (size_t i = 0; i < task.params.size(); ++i) {
-            const bool missing = i >= e.args.size();
-            globalsOnly = missing;
-            args.push_back(owned(missing ? *task.params[i].value : *e.args[i],
-                                 task.params[i].type));
+            if (args[i]) continue;
+            globalsOnly = true;
+            args[i] = owned(*task.params[i].value, task.params[i].type);
             globalsOnly = false;
-            hold(args.back(), task.params[i].type);
+            hold(args[i], task.params[i].type);
         }
         for (Value* arg : args) unhold(arg);
         Value* result = builder.CreateCall(tasks.at(e.text), args);

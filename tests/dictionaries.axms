@@ -1,0 +1,55 @@
+// dictionaries: access, methods, iteration, comparison
+
+CUE test_basics() {
+    DICT(STR, INT) stock = {"apple": 3, "banana": 5,};
+    stock["cherry"] = 7;
+    stock["apple"] += 1;
+    SAY(stock.LEN(), stock["apple"], stock.HAS("banana"), stock.HAS("grape"));
+    DICT(STR, INT) copy = stock;
+    copy.REMOVE("banana");
+    SAY(stock.LEN(), copy.LEN());
+    FOR (key IN stock) { SAY("{key} = {stock[key]}"); }
+    DICT(INT, STR) names = {};
+    names[1] = "one";
+    names[2] = "two";
+    names[1] += "!";
+    SAY(names[1], names[2]);
+    SAY({"one": 1, "two": 2});
+}
+
+CUE test_methods() {
+    DICT(STR, INT) d = {"b": 2, "a": 1};
+    SAY(d.KEYS(), d.VALUES());
+    d.CLEAR();
+    SAY(d, d.LEN());
+    d["again"] = 1;
+    SAY(d);
+}
+
+CUE test_key_value_iteration() {
+    DICT(STR, LIST(STR)) groups = {"a": ["x"], "b": []};
+    FOR (key, value IN groups INDEX i) {
+        value.PUSH("local copy");
+        groups[key].PUSH("stored");
+        SAY(i, key, value);
+    }
+    SAY(groups);
+}
+
+CUE test_comparison() {
+    DICT(STR, FLOAT) x = {"p": 1.0, "q": 2.0};
+    DICT(STR, FLOAT) y = {"q": 2.0, "p": 1.0};
+    SAY(x == y);
+    DICT(STR, INT) a = {"x": 1, "y": 2};
+    DICT(STR, INT) b = {"y": 3, "x": 1};
+    SAY(a < b, a > b, a <= b, b >= a);
+    DICT(STR, INT) c = {"x": 1};
+    SAY(c < a, c > a, a <= {"y": 2, "x": 1}, a < {"y": 2, "x": 1});
+    DICT(INT, LIST(STR)) d = {2: ["b"], 1: ["a"]};
+    SAY(d < {1: ["a"], 2: ["c"]}, [a] < [b], {1: a} < {1: b});
+}
+
+test_basics();
+test_methods();
+test_key_value_iteration();
+test_comparison();

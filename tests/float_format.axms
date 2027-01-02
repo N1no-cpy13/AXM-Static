@@ -1,7 +1,0 @@
-@LOAD <math>
-SAY(STR(PI, 2), STR(PI, 0), STR(2, 3), STR(-1.5, 4), STR(INF, 2));
-SAY(STR(0.1 + 0.2), STR(100.0), 1.0 / 3.0);
-FLOAT32 third = 1.0 / 3.0;
-SAY(STR(third), STR(third, 10));
-ATTEMPT { SAY(STR(PI, -1)); }
-OTHERWISE (message, line) { SAY(message); }

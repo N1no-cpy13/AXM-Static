@@ -14,17 +14,29 @@
 
 void axms_fail(int line, const char* message);
 
+/* where values are written: stdout, or stderr during EPRINT */
+static FILE* sink;
+#define OUT (sink ? sink : stdout)
+
 void axms_begin(void) { fputs("[AXIOM] ", stdout); }
 void axms_end(void) {
     putchar('\n');
     fflush(stdout);
 }
+void axms_to_stderr(void) {
+    fflush(stdout);
+    sink = stderr;
+}
+void axms_print_end(void) {
+    fflush(OUT);
+    sink = NULL;
+}
 
-void axms_int(long long value) { printf("%lld", value); }
-void axms_uint(unsigned long long value) { printf("%llu", value); }
-void axms_bool(int value) { fputs(value ? "TRUE" : "FALSE", stdout); }
-void axms_char(int value) { putchar(value); }
-void axms_str(const char* value) { fputs(value, stdout); }
+void axms_int(long long value) { fprintf(OUT, "%lld", value); }
+void axms_uint(unsigned long long value) { fprintf(OUT, "%llu", value); }
+void axms_bool(int value) { fputs(value ? "TRUE" : "FALSE", OUT); }
+void axms_char(int value) { fputc(value, OUT); }
+void axms_str(const char* value) { fputs(value, OUT); }
 
 /* shortest text that reads back as the same number, always with a decimal point
    (very large and very small numbers use an exponent) */
@@ -55,7 +67,7 @@ static void format_real(char* text, size_t size_of_text, double value, int singl
 static void print_real(double value, int single) {
     char text[64];
     format_real(text, sizeof text, value, single);
-    fputs(text, stdout);
+    fputs(text, OUT);
 }
 
 void axms_float(double value) { print_real(value, 0); }
@@ -161,7 +173,7 @@ static const char* enum_name(const char* type, int value, size_t* length) {
 void axms_enum(int value, const char* type) {
     size_t length;
     const char* name = enum_name(type, value, &length);
-    fwrite(name, 1, length, stdout);
+    fwrite(name, 1, length, OUT);
 }
 
 static char* copy_part(const char* text, size_t length) {
@@ -196,6 +208,7 @@ char* axms_str_concat(const char* a, const char* b) {
 }
 
 char axms_str_at(const char* text, long long index, int line) {
+    if (index < 0) index += axms_str_length(text); /* -1 is the last one */
     if (index < 0 || index >= axms_str_length(text)) {
         axms_fail(line, "STR index out of range");
         return 0;
@@ -389,6 +402,7 @@ void axms_list_free(AxList* list) {
 long long axms_list_length(const AxList* list) { return list->length; }
 
 void* axms_list_at(AxList* list, long long index, int line) {
+    if (index < 0) index += list->length;
     if (index < 0 || index >= list->length) {
         axms_fail(line, "List index out of range");
         return NULL;
@@ -686,7 +700,7 @@ char* axms_to_text(const void* value, const char* type) {
 
 void axms_print(const void* value, const char* type) {
     char* text = axms_to_text(value, type);
-    fputs(text, stdout);
+    fputs(text, OUT);
     free(text);
 }
 
@@ -720,6 +734,8 @@ int axms_str_ends_with(const char* text, const char* part) {
 }
 
 char* axms_str_slice(const char* text, long long start, long long end, int line) {
+    if (start < 0) start += axms_str_length(text);
+    if (end < 0) end += axms_str_length(text);
     if (start < 0 || end < start || end > axms_str_length(text)) {
         axms_fail(line, "SLICE() range is out of bounds");
         return NULL;
@@ -770,6 +786,43 @@ char* axms_str_replace(const char* text, const char* old, const char* replacemen
     }
     add(&out, text);
     return out.text;
+}
+
+long long axms_str_find_from(const char* text, const char* part, long long start, int line) {
+    const long long length = axms_str_length(text);
+    if (start < 0) start += length;
+    if (start < 0 || start > length) {
+        axms_fail(line, "FIND() start is out of range");
+        return -1;
+    }
+    const char* found = strstr(text + start, part);
+    return found ? (long long)(found - text) : -1;
+}
+
+static char* pad(const char* text, long long width, const char* fill, int left, int line) {
+    if (strlen(fill) != 1) {
+        axms_fail(line, "the fill of PAD_LEFT() and PAD_RIGHT() is one character");
+        return NULL;
+    }
+    if (width > 100000000) {
+        axms_fail(line, "PAD width is too large");
+        return NULL;
+    }
+    const size_t size = strlen(text);
+    const size_t total = width > (long long)size ? (size_t)width : size;
+    char* result = checked(malloc(total + 1));
+    memset(result, *fill, total);
+    memcpy(left ? result + (total - size) : result, text, size);
+    result[total] = '\0';
+    return result;
+}
+
+char* axms_str_pad_left(const char* text, long long width, const char* fill, int line) {
+    return pad(text, width, fill, 1, line);
+}
+
+char* axms_str_pad_right(const char* text, long long width, const char* fill, int line) {
+    return pad(text, width, fill, 0, line);
 }
 
 char* axms_str_repeat(const char* text, long long times, int line) {
@@ -841,6 +894,7 @@ long long axms_list_count(const AxList* list, const void* needle) {
 
 /* makes room at 'index' and returns where the new item goes */
 void* axms_list_insert(AxList* list, long long index, int line) {
+    if (index < 0) index += list->length;
     if (index < 0 || index > list->length) {
         axms_fail(line, "List index out of range");
         return NULL;
@@ -853,6 +907,7 @@ void* axms_list_insert(AxList* list, long long index, int line) {
 
 void axms_list_remove(AxList* list, long long index, int line) {
     if (!axms_list_at(list, index, line)) return;
+    if (index < 0) index += list->length;
     drop_value(item_at(list, index), list->type);
     memmove(item_at(list, index), item_at(list, index + 1),
             (size_t)((list->length - 1 - index) * list->size));
@@ -860,6 +915,8 @@ void axms_list_remove(AxList* list, long long index, int line) {
 }
 
 AxList* axms_list_slice(const AxList* from, long long start, long long end, int line) {
+    if (start < 0) start += from->length;
+    if (end < 0) end += from->length;
     if (start < 0 || end < start || end > from->length) {
         axms_fail(line, "SLICE() range is out of bounds");
         return NULL;
@@ -1145,7 +1202,7 @@ long long axms_lcm(long long a, long long b, uint64_t largest, int is_signed, in
 long long axms_pow_int(long long base, long long exponent, uint64_t largest, int is_signed,
                        int line) {
     if (is_signed && exponent < 0) {
-        axms_fail(line, "POW() of integers needs an exponent of 0 or more");
+        axms_fail(line, "an integer power needs an exponent of 0 or more");
         return 0;
     }
     const int negative = is_signed && base < 0 && (exponent & 1);
@@ -1158,7 +1215,7 @@ long long axms_pow_int(long long base, long long exponent, uint64_t largest, int
     }
     /* the smallest signed value is one further from 0 than the largest */
     const long long value =
-        fitted(result, too_big, largest + (negative ? 1 : 0), line, "POW() overflow");
+        fitted(result, too_big, largest + (negative ? 1 : 0), line, "integer power overflow");
     return negative ? (long long)(0 - (uint64_t)value) : value;
 }
 
@@ -1217,6 +1274,63 @@ static int compare_values(const void* a, const void* b, const char* type) {
     sort_type = type;
     const int order = compare_items(a, b);
     return (order > 0) - (order < 0);
+}
+
+/* ---------- SUM, MIN, MAX of a LIST ---------- */
+#define SUM_WHOLE(T)                                                            \
+    {                                                                           \
+        T total = 0;                                                            \
+        for (long long i = 0; i < list->length; ++i)                            \
+            if (__builtin_add_overflow(total, *(const T*)item_at(list, i), &total)) { \
+                axms_fail(line, "SUM() overflow");                              \
+                return;                                                         \
+            }                                                                   \
+        *(T*)out = total;                                                       \
+        return;                                                                 \
+    }
+
+#define SUM_REAL(T)                                                             \
+    {                                                                           \
+        T total = 0;                                                            \
+        for (long long i = 0; i < list->length; ++i) total += *(const T*)item_at(list, i); \
+        *(T*)out = total;                                                       \
+        return;                                                                 \
+    }
+
+void axms_list_sum(const AxList* list, void* out, int line) {
+    switch (*list->type) {
+        case '1': SUM_WHOLE(int8_t)
+        case '2': SUM_WHOLE(int16_t)
+        case '4': SUM_WHOLE(int32_t)
+        case '8': SUM_WHOLE(int64_t)
+        case 'B': SUM_WHOLE(uint8_t)
+        case 'H': SUM_WHOLE(uint16_t)
+        case 'I': SUM_WHOLE(uint32_t)
+        case 'Q': SUM_WHOLE(uint64_t)
+        case 'f': SUM_REAL(float)
+        default: SUM_REAL(double)
+    }
+}
+
+/* the smallest or largest item; any NAN makes the answer NAN */
+void axms_list_extreme(const AxList* list, void* out, int largest, int line) {
+    if (!list->length) {
+        axms_fail(line, largest ? "MAX() of an empty LIST" : "MIN() of an empty LIST");
+        return;
+    }
+    long long best = 0;
+    for (long long i = 0; i < list->length; ++i) {
+        const void* item = item_at(list, i);
+        if ((*list->type == 'd' && isnan(*(const double*)item)) ||
+            (*list->type == 'f' && isnan(*(const float*)item))) {
+            best = i;
+            break;
+        }
+        const int order = compare_values(item, item_at(list, best), list->type);
+        if (largest ? order > 0 : order < 0) best = i;
+    }
+    memcpy(out, item_at(list, best), (size_t)list->size);
+    own_value(out, list->type);
 }
 
 /* ---------- DICT methods ---------- */

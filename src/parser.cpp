@@ -288,11 +288,19 @@ private:
                 expect(TokenKind::LParen, "'(' after FOR");
                 s->name = expect(TokenKind::Identifier, "loop variable").text;
                 local(s->name);
+                if (match(TokenKind::Comma)) {  // FOR (k, v IN dict)
+                    s->valueName = expect(TokenKind::Identifier, "a name for the value").text;
+                    local(s->valueName);
+                }
                 expect(TokenKind::KwIn, "IN");
                 s->expr = expression();
                 if (match(TokenKind::DotDot)) {  // start..end
                     s->start = std::move(s->expr);
                     s->expr = expression();
+                    if (check(TokenKind::Identifier) && cur().text == "STEP") {
+                        advance();
+                        s->stride = expression();
+                    }
                 }
                 if (match(TokenKind::KwIndex)) {
                     s->indexName = expect(TokenKind::Identifier, "index variable").text;
@@ -318,7 +326,7 @@ private:
                 return s;
             }
             case TokenKind::KwSay:
-                return say();
+                return say("SAY");
             case TokenKind::KwSwitch:
                 return switchStatement();
             case TokenKind::KwAttempt:
@@ -342,6 +350,10 @@ private:
                 break;
         }
 
+        // PRINT and EPRINT are not reserved: a CUE of the same name wins
+        if (check(TokenKind::Identifier) && (cur().text == "PRINT" || cur().text == "EPRINT") &&
+            next().kind == TokenKind::LParen && !hasCue(cur().text))
+            return say(cur().text);
         if (check(TokenKind::Identifier) && cur().text == "SAYF" &&
             next().kind == TokenKind::StringLiteral)
             fail("SAYF was removed, SAY(\"...{x}...\") does the same");
@@ -449,7 +461,10 @@ private:
         expect(TokenKind::LBrace, "'{'");
         while (check(TokenKind::KwCase)) {
             auto c = make(Stmt::Kind::Case, advance().line);
-            c->expr = condition("CASE");
+            expect(TokenKind::LParen, "'(' after CASE");
+            c->expr = expression();
+            while (match(TokenKind::Comma)) c->values.push_back(expression());
+            expect(TokenKind::RParen, "')'");
             c->body = block();
             s->body.push_back(std::move(c));
         }
@@ -459,10 +474,17 @@ private:
         return s;
     }
 
-    // SAY(a, b, ...)  prints the values separated by spaces
-    StmtPtr say() {
+    bool hasCue(const std::string& name) const {
+        for (size_t i = 0; i + 1 < tokens.size(); ++i)
+            if (tokens[i].kind == TokenKind::KwCue && tokens[i + 1].text == name) return true;
+        return false;
+    }
+
+    // SAY(a, b, ...)  prints the values separated by spaces; PRINT and EPRINT do too
+    StmtPtr say(const std::string& command) {
         auto s = make(Stmt::Kind::Say, advance().line);
-        expect(TokenKind::LParen, "'(' after SAY");
+        s->op = command;
+        expect(TokenKind::LParen, "'(' after " + command);
         do {
             if (!s->parts.empty())
                 s->parts.push_back(makeExpr(Expr::Kind::Str, " ", s->line));
@@ -646,12 +668,22 @@ private:
         return inverse;
     }
 
-    ExprPtr comparison() {
+    // a ?? b: a, or b when a is NULL
+    ExprPtr coalesce() {
         ExprPtr left = bitOr();
+        if (check(TokenKind::QuestionQuestion)) {
+            const Token& op = advance();
+            return binary(op, std::move(left), coalesce());
+        }
+        return left;
+    }
+
+    ExprPtr comparison() {
+        ExprPtr left = coalesce();
         if (check(TokenKind::KwIs)) return isTest(std::move(left));
         if (atComparison()) {
             const Token& op = advance();
-            left = binary(op, std::move(left), bitOr());
+            left = binary(op, std::move(left), coalesce());
             if (atComparison()) fail("comparisons cannot be chained, use AND");
         }
         return left;
@@ -681,7 +713,17 @@ private:
             const Token& op = advance();
             return unary(op, factor());
         }
-        return postfix();
+        return power();
+    }
+
+    // ** binds tighter than a minus before it: -2 ** 2 is -4; 2 ** 3 ** 2 is 2 ** 9
+    ExprPtr power() {
+        ExprPtr base = postfix();
+        if (check(TokenKind::StarStar)) {
+            const Token& op = advance();
+            return binary(op, std::move(base), factor());
+        }
+        return base;
     }
 
     // list[i] and list.METHOD(...)
@@ -718,6 +760,16 @@ private:
     void arguments(Expr& into, TokenKind close, const std::string& what) {
         if (!check(close)) {
             do {
+                if (into.kind == Expr::Kind::List && !into.args.empty() && check(close))
+                    break;  // [1, 2, ]
+                if (into.kind == Expr::Kind::Call) {  // f(a: 1)
+                    std::string name;
+                    if (check(TokenKind::Identifier) && next().kind == TokenKind::Colon) {
+                        name = advance().text;
+                        advance();
+                    }
+                    into.names.push_back(name);
+                }
                 into.args.push_back(expression());
             } while (match(TokenKind::Comma));
         }
@@ -757,6 +809,7 @@ private:
                 auto dict = makeExpr(Expr::Kind::Dict, "dict", t.line);
                 if (!check(TokenKind::RBrace)) {
                     do {
+                        if (!dict->args.empty() && check(TokenKind::RBrace)) break;  // {1: 2, }
                         dict->args.push_back(expression());
                         expect(TokenKind::Colon, "':' between key and value");
                         dict->args.push_back(expression());

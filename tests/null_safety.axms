@@ -1,0 +1,49 @@
+// null safety: nullable types, checks, and the ?? fallback
+
+CUE index_of(LIST(INT) items, INT target) -> INT? {
+    FOR (i IN items.LEN()) {
+        IF (items[i] == target) { RETURN i; }
+    }
+    RETURN NULL;
+}
+CUE report(INT? position) {
+    IF (position == NULL) { SAY("not found"); RETURN; }
+    SAY("found at {position}");
+}
+CUE lookup(INT key) -> STR? {
+    IF (key > 0) { RETURN "found {key}"; }
+    RETURN NULL;
+}
+CUE fallback() -> STR { SAY("fallback used"); RETURN "none" + ""; }
+
+CUE test_null_checks() {
+    report(index_of([5, 6, 7], 6));
+    report(index_of([5, 6, 7], 9));
+    STR? text = NULL;
+    IF (text == NULL) { SAY("empty"); }
+    IF (text IS STR) { SAY(text.LEN()); }
+    SAY(text IS STR?);
+    text = "filled";
+    IF (text != NULL) { SAY(text); }
+    LIST(INT)? items = NULL;
+    IF (items == NULL) { items = [90, 80]; }
+    IF (items != NULL AND items.LEN() > 0) { SAY(items[0]); }
+    INT? later = NULL;
+    WHILE (later == NULL) { later = 3; }
+    SAY(later + 1);
+}
+
+CUE test_fallback_operator() {
+    STR? name = NULL;
+    INT? count = NULL;
+    SAY(name ?? "guest", count ?? 0, (count ?? 5) + 1);
+    name = "admin";
+    SAY(name ?? "guest");
+    SAY(lookup(1) ?? fallback());
+    SAY(lookup(0) ?? fallback());
+    STR? other = lookup(0) ?? lookup(2);
+    SAY(other ?? "?", lookup(0) ?? lookup(0) ?? "last" + "!");
+}
+
+test_null_checks();
+test_fallback_operator();

@@ -1,6 +1,7 @@
 // src/lexer.cpp
 #include "lexer.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <unordered_map>
@@ -57,6 +58,7 @@ const std::unordered_map<std::string, TokenKind> KEYWORDS = {
 // longer operators must come first
 const std::pair<const char*, TokenKind> OPERATORS[] = {
     {"<<=", TokenKind::ShiftLeftAssign}, {">>=", TokenKind::ShiftRightAssign},
+    {"**", TokenKind::StarStar},      {"??", TokenKind::QuestionQuestion},
     {"<<", TokenKind::ShiftLeft},     {">>", TokenKind::ShiftRight},
     {"&=", TokenKind::AmpAssign},     {"|=", TokenKind::PipeAssign},
     {"^=", TokenKind::CaretAssign},   {"&", TokenKind::Amp},
@@ -178,7 +180,11 @@ private:
         pos += 2;
         const size_t start = pos;
         while (isNameChar(peek())) ++pos;
-        const std::string digits = src.substr(start, pos - start);
+        std::string digits = src.substr(start, pos - start);
+        if (!digits.empty() && (digits.front() == '_' || digits.back() == '_' ||
+                                digits.find("__") != std::string::npos))
+            fail("'_' in a number goes between two digits");
+        digits.erase(std::remove(digits.begin(), digits.end(), '_'), digits.end());
         const char* allowed = base == 16 ? "0123456789abcdefABCDEF" : "01";
         if (digits.empty() || digits.find_first_not_of(allowed) != std::string::npos ||
             peek() == '.')
@@ -194,15 +200,26 @@ private:
         if (peek() == '0' && (peek(1) == 'b' || peek(1) == 'B')) return lexBased(2);
         const size_t start = pos;
         bool isFloat = false;
-        while (isDigit(peek())) ++pos;
+        const auto digits = [&] {  // 1_000_000: '_' only between two digits
+            while (isDigit(peek()) || (peek() == '_' && isDigit(peek(1)))) ++pos;
+        };
+        digits();
         if (peek() == '.' && isDigit(peek(1))) {
             isFloat = true;
             ++pos;
-            while (isDigit(peek())) ++pos;
+            digits();
         }
-        const std::string text = src.substr(start, pos - start);
+        if ((peek() == 'e' || peek() == 'E') &&  // 1e9, 2.5E-3
+            (isDigit(peek(1)) || ((peek(1) == '+' || peek(1) == '-') && isDigit(peek(2))))) {
+            isFloat = true;
+            pos += 2;
+            digits();
+        }
+        std::string text = src.substr(start, pos - start);
         if (isNameChar(peek()) || (peek() == '.' && peek(1) != '.'))
             fail("invalid number '" + text + peek() + "'");
+
+        text.erase(std::remove(text.begin(), text.end(), '_'), text.end());
 
         if (!isFloat) {
             errno = 0;

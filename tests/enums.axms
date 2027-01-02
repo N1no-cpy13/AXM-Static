@@ -1,0 +1,41 @@
+// enums: values, numbering, switching, use inside collections
+
+ENUM Color { RED, GREEN, BLUE }
+ENUM Code { OK = 200, MOVED, MISSING = 404 }
+
+CUE next_color(Color c) -> Color {
+    IF (c == Color.RED) { RETURN Color.GREEN; }
+    RETURN Color.BLUE;
+}
+CUE describe(STR name = "world", Code code = Code.OK) -> STR { RETURN "{name} {code} {INT(code)}"; }
+
+CUE test_values() {
+    Color c = Color.RED;
+    SAY(c, next_color(c), INT(c), INT(Color.BLUE));
+    SAY("color is {next_color(next_color(c))}", STR(c) + "!", c != Color.BLUE);
+    SWITCH (next_color(c)) {
+        CASE (Color.RED) { SAY("red"); }
+        CASE (Color.GREEN) { SAY("green"); }
+        DEFAULT { SAY("other"); }
+    }
+    Color? optional = NULL;
+    SAY(optional == NULL);
+}
+
+CUE test_explicit_numbers() {
+    SAY(describe(), describe("axm", Code.MOVED), describe("x", Code.MISSING));
+}
+
+CUE test_collections() {
+    LIST(Color) all = [Color.BLUE, Color.RED, Color.GREEN];
+    all.SORT();
+    SAY(all, all.HAS(Color.GREEN), all.FIND(Color.BLUE));
+    DICT(Color, INT) priority = {Color.RED: 1};
+    priority[Color.BLUE] = 3;
+    FOR (key IN priority) { SAY("{key} = {priority[key]}"); }
+    SAY(priority, priority.HAS(Color.GREEN));
+}
+
+test_values();
+test_explicit_numbers();
+test_collections();

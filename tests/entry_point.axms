@@ -1,0 +1,9 @@
+// entry point: top-level statements run first, then main(args)
+// Run with: ./entry_point one two
+
+SAY("top-level runs first");
+
+CUE main(LIST(STR) args) -> INT {
+    FOR (arg IN args INDEX i) { SAY("arg {i}: {arg}"); }
+    RETURN args.LEN();
+}

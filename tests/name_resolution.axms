@@ -1,4 +1,4 @@
-// module names can still be used for your own variables and CUEs 
+// name resolution: module names can be reused for your own variables and CUEs
 @LOAD <math>
 @LOAD <regex>
 

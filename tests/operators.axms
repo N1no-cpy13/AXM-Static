@@ -1,14 +1,46 @@
-// arithmetic, comparison, logic, and compound assignment
-SAY(7 + 3, 7 - 3, 7 * 3, 7 / 3, 7 % 3, -7 % 3);
-SAY(1 < 2, 2 <= 1, 3 == 3, 3 != 3);
-SAY(TRUE AND FALSE, TRUE OR FALSE, NOT TRUE);
+// operators: bitwise, power, increment and decrement
 
-INT value = 10;
-value += 5; SAY(value);
-value -= 3; SAY(value);
-value *= 2; SAY(value);
-value /= 4; SAY(value);
-value %= 4; SAY(value);
+CUE test_bitwise() {
+    SAY(12 & 10, 12 | 10, 12 ^ 10, ~5);
+    SAY(1 << 4, 256 >> 2, -16 >> 2);
+    UINT8 byte = 200;
+    SAY(~byte, byte << 1, byte >> 3);
+}
 
-INT! LIMIT = 100;
-SAY("limit = {LIMIT}, {{braces}}");
+CUE test_bitwise_assignment() {
+    INT flags = 0;
+    flags |= 1 << 2; SAY(flags);
+    flags &= 6; SAY(flags);
+    flags ^= 5; SAY(flags);
+    flags <<= 3; SAY(flags);
+    flags >>= 1; SAY(flags);
+    IF (flags & 4 == 4) { SAY("bit 2 is set"); }
+}
+
+CUE test_power() {
+    SAY(2 ** 10, -2 ** 2, 2 ** 3 ** 2, 2.0 ** -1, 9 ** 0.5, 3 * 2 ** 2);
+    FLOAT half = 2 ** -1;
+    SAY(half);
+    ATTEMPT { INT8 base = 2; SAY(base ** 8); }
+    OTHERWISE (message, line) { SAY(message); }
+    ATTEMPT { SAY(2 ** -1); }
+    OTHERWISE (message, line) { SAY(message); }
+}
+
+CUE test_increment_and_decrement() {
+    INT x = 5;
+    SAY(x--1, 5--3);
+    x--;
+    SAY(x);
+    x++;
+    x++;
+    x--;
+    LIST(INT) items = [1, 2, 3];
+    items[0]++;
+    SAY(x, items);
+}
+
+test_bitwise();
+test_bitwise_assignment();
+test_power();
+test_increment_and_decrement();

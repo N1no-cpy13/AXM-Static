@@ -1,0 +1,40 @@
+// functions passed by name: MAP, FILTER, REDUCE, SORT
+
+CUE double(INT n) -> INT { RETURN n * 2; }
+CUE even(INT n) -> BOOL { RETURN n % 2 == 0; }
+CUE sum(INT total, INT n) -> INT { RETURN total + n; }
+CUE label(INT n) -> STR { RETURN "#{n}"; }
+CUE glue(STR total, STR word) -> STR { RETURN total + word; }
+CUE wrap(STR word) -> LIST(STR) { RETURN [word]; }
+CUE divide_ten(INT n) -> INT { RETURN 10 / n; }
+CUE descending(INT a, INT b) -> BOOL { RETURN a > b; }
+CUE ignore_case(STR a, STR b) -> BOOL { RETURN a.LOWER() < b.LOWER(); }
+CUE by_age(DICT(STR, INT) a, DICT(STR, INT) b) -> BOOL { RETURN a["age"] < b["age"]; }
+CUE failing(STR a, STR b) -> BOOL { FAIL("cannot compare " + a); }
+
+CUE test_map_filter_reduce() {
+    LIST(INT) a = [1, 2, 3, 4];
+    SAY(a.MAP(double), a.FILTER(even), a.REDUCE(sum, 0), a);
+    SAY(a.MAP(label).REDUCE(glue, ""), ["x", "y"].MAP(wrap));
+    SAY(a.FILTER(even).MAP(double).REDUCE(sum, 100));
+    ATTEMPT { SAY([1, 0].MAP(divide_ten)); }
+    OTHERWISE (message, line) { SAY(message); }
+}
+
+CUE test_sort_with_comparator() {
+    LIST(INT) numbers = [3, 1, 2, 5, 4];
+    numbers.SORT(descending);
+    SAY(numbers);
+    LIST(STR) words = ["pear", "Apple", "banana", "apple"];
+    words.SORT(ignore_case);
+    SAY(words);
+    LIST(DICT(STR, INT)) people = [{"id": 1, "age": 30}, {"id": 2, "age": 20}, {"id": 3, "age": 30}];
+    people.SORT(by_age);
+    SAY(people);
+    ATTEMPT { words.SORT(failing); }
+    OTHERWISE (message, line) { SAY(message); }
+    SAY(words.LEN());
+}
+
+test_map_filter_reduce();
+test_sort_with_comparator();

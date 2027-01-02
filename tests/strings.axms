@@ -1,17 +1,90 @@
-// STR: concatenation, LEN, index, STR(x)
+// strings: concatenation, indexing, methods, slices, interpolation, literals
+
 CUE greet(STR name) -> STR { RETURN "hello, " + name; }
+CUE describe(STR name, INT size) -> STR { RETURN "{name}: {size} items"; }
 
-STR text = "abc";
-STR joined = text + "def";
-joined += "!";
-SAY(joined, joined.LEN(), joined[0]);
-SAY(greet("world"));
+CUE test_basics() {
+    STR text = "abc";
+    STR joined = text + "def";
+    joined += "!";
+    SAY(joined, joined.LEN(), joined[0]);
+    SAY(greet("world"));
+    INT count = 3;
+    SAY("items: " + STR(count));
+    STR row = "";
+    FOR (i IN 5) { row += STR(i); }
+    SAY("row = {row}");
+}
 
-INT count = 3;
-STR label = "items: " + STR(count);
-SAY(label);
-SAY(STR(2.5) + " " + STR(TRUE) + " " + STR('x'));
+CUE test_comparison() {
+    STR name = "beta";
+    SAY(name == "beta", name != "beta", "alpha" < name, "b" > name);
+    SAY('a' < 'b', 'z' <= 'a');
+}
 
-STR row = "";
-FOR (i IN 5) { row += STR(i); }
-SAY("row = {row}");
+CUE test_methods() {
+    STR text = "  Hello, World  ";
+    STR clean = text.TRIM();
+    SAY(clean, clean.UPPER(), clean.LOWER());
+    SAY(clean.HAS("World"), clean.FIND("o"), clean.FIND("z"), clean.COUNT("o"));
+    SAY(clean.STARTS_WITH("Hell"), clean.ENDS_WITH("ld"));
+    SAY(clean.SLICE(0, 5), clean.REPLACE("o", "0"), "ab".REPEAT(3), clean.REVERSE());
+    LIST(STR) parts = "red,green,,blue".SPLIT(",");
+    SAY(parts, parts.LEN());
+    SAY(parts.JOIN(" / "));
+    SAY("a b".SPLIT(" ")[1].UPPER());
+    ATTEMPT { SAY(clean.SLICE(3, 99)); }
+    OTHERWISE (message, line) { SAY(message); }
+}
+
+CUE test_find_from_and_padding() {
+    SAY("5".PAD_LEFT(3, "0"), "ab".PAD_RIGHT(4, ".") + "|", "long".PAD_LEFT(2, " "));
+    SAY("banana".FIND("a"), "banana".FIND("a", 2), "banana".FIND("a", -1), "banana".FIND("z", 0));
+}
+
+CUE test_slices_and_indexes() {
+    STR text = "abcdef";
+    SAY(text[1..4], text[2..text.LEN()], text[-1], text[0..-1] /* inline comment */);
+}
+
+CUE test_utf8_boundaries() {
+    STR word = "héllo";
+    ATTEMPT { SAY(word.SLICE(0, 2)); }
+    OTHERWISE (message, line) { SAY(message); }
+    SAY(word.SLICE(0, 3), word[3..6]);
+    SAY("a\r\n".LEN());
+}
+
+CUE test_interpolation() {
+    STR line = describe("queue", 40 + 2);
+    SAY(line);
+    LIST(INT) numbers = [1, 2];
+    SAY("list = {numbers}, size = {numbers.LEN()}, {{braces}}");
+    SAY(STR(numbers) + STR(TRUE));
+    LIST(STR) names = ["a", "b"];
+    SAY("{names.JOIN(", ")} | {"x}}" + "{{"} | {{ok}}");
+    SAY("{names.JOIN(\"-\")}", "{{{names.LEN()}}}", "{ {"k": 1}["k"] }");
+}
+
+CUE test_multiline_and_raw() {
+    STR name = "AXMS";
+    STR block = """
+Hello {name},
+  "quotes" are fine here \t and escapes still work.
+""";
+    SAY(block.LEN() > 0);
+    SAY(block);
+    SAY(r"C:\new\temp\", r"{not a value}");
+    SAY(r"""line "one"
+line \two""");
+    SAY("{name + r"\n"}", """ "edge" """, """x "y"""");
+}
+
+test_basics();
+test_comparison();
+test_methods();
+test_find_from_and_padding();
+test_slices_and_indexes();
+test_utf8_boundaries();
+test_interpolation();
+test_multiline_and_raw();

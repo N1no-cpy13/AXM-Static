@@ -1,14 +1,41 @@
-// number types, BOOL, CHAR, STR, and conversions
-INT8 a = -128; UINT8 b = 255; INT16 c = -32768; UINT16 d = 65535;
-INT32 e = 2147483647; UINT32 f = 4294967295; INT g = -9000000000; UINT64 h = 18446744073709551615;
-SAY(a, b, c, d);
-SAY(e, f);
-SAY(g, h);
+// types: numeric ranges, conversions, TYPE and IS
 
-FLOAT32 x = 0.1; FLOAT y = 2.5;
-SAY(x, y);
+ENUM Color { RED }
 
-BOOL flag = TRUE; CHAR letter = 'z'; STR text = "text";
-SAY(flag, letter, text);
+CUE test_numeric_limits() {
+    INT8 a = -128; UINT8 b = 255; INT16 c = -32768; UINT16 d = 65535;
+    INT32 e = 2147483647; UINT32 f = 4294967295;
+    INT g = -9000000000; UINT64 h = 18446744073709551615;
+    SAY(a, b, c, d);
+    SAY(e, f);
+    SAY(g, h);
+    FLOAT32 single = 0.1; FLOAT double_value = 2.5;
+    SAY(single, double_value);
+    BOOL flag = TRUE; CHAR letter = 'z'; STR text = "text";
+    SAY(flag, letter, text);
+}
 
-SAY(INT(y), FLOAT(7), INT8(100));
+CUE test_conversions() {
+    SAY(INT(2.5), FLOAT(7), INT8(100));
+    INT parsed_int = INT("-42");
+    FLOAT parsed_float = FLOAT("2.5");
+    UINT8 parsed_byte = UINT8("200");
+    SAY(parsed_int + 1, parsed_float * 2.0, parsed_byte);
+    SAY(INT('A'), CHAR(66), CHAR(INT('a') ^ 32));
+    SAY(STR(2.5) + " " + STR(TRUE) + " " + STR('x'));
+}
+
+CUE test_type_queries() {
+    INT number = 5;
+    STR? optional = NULL;
+    LIST(STR) words = [];
+    SAY(TYPE(number), TYPE(optional), TYPE(words), TYPE(2.5), TYPE(Color.RED));
+    SAY(number IS INT, number IS STR, number IS NOT STR, words IS LIST(STR));
+    SAY(optional IS NULL, optional IS NOT NULL, optional IS STR, optional IS STR?);
+    optional = "axm";
+    IF (optional IS STR) { SAY("length {optional.LEN()}"); }
+}
+
+test_numeric_limits();
+test_conversions();
+test_type_queries();

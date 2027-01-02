@@ -115,6 +115,8 @@ struct Expr {
     bool shared = false;        // Name of a SHARED variable, filled by the checker
     bool builtin = false;       // Call of a built-in function, filled by the checker
     Type asked = Type::Void;    // Is: the type after IS
+    std::vector<std::string> names;  // Call: "a" in f(a: 1), empty for the others
+    std::vector<size_t> slots;       // Call with names: the parameter of each value
 };
 
 struct Stmt;
@@ -134,6 +136,9 @@ struct Stmt {
     bool shared = false;         // VarDecl written as SHARED
     bool step = false;           // Assign written as ++ or --
     ExprPtr start;               // For: the first number of a..b
+    ExprPtr stride;              // For: the number after STEP, may be null
+    std::string valueName;       // For: v in FOR (k, v IN dict)
+    std::vector<ExprPtr> values;  // Case: the values after the first
     std::string name;            // VarDecl, Assign, For
     std::string op;              // Assign: =, +=, ...
     ExprPtr expr;                // value, condition, limit, or subject (null: bare RETURN)

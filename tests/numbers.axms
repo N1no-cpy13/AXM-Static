@@ -1,0 +1,60 @@
+// numbers: literal forms, widening, NAN and INF, FLOAT formatting
+
+CUE half_of(FLOAT x = 4) -> FLOAT { RETURN x * 2; }
+
+CUE test_literal_forms() {
+    SAY(0xFF, 0b1010, 0xF0 | 0b0001);
+    SAY(1_000_000, 0xFF_FF, 0b1010_1010, 1e3, 2.5E-3, 1_000.5);
+}
+
+CUE test_int_to_float() {
+    FLOAT whole = 3;
+    FLOAT quotient = 7 / 2;
+    FLOAT32 small = -2;
+    whole += 1;
+    SAY(whole, quotient, small, FLOAT(7 / 2), 2 * 2.5, whole > 1);
+    LIST(FLOAT) values = [1, -2, 3.5];
+    SAY(values, [1, 2.5]);
+    SAY(half_of(), half_of(5));
+}
+
+CUE test_float32_overflow() {
+    FLOAT big = 1000000000000000000000000000000000000000.0;
+    ATTEMPT { SAY(FLOAT32(big)); }
+    OTHERWISE (message, line) { SAY(message); }
+}
+
+CUE test_nan_and_inf() {
+    SAY(NAN, INF, -INF);
+    SAY(NAN == NAN, NAN != NAN, INF > 1.0, -INF < 1, 2 * INF, INF - INF);
+    FLOAT32 small = -INF;
+    SAY(small, FLOAT("NAN"), FLOAT(STR(-INF)));
+    LIST(FLOAT) values = [2.0, NAN, -INF, 1.0, INF];
+    values.SORT();
+    SAY(values);
+    ATTEMPT { SAY(1.0 / 0.0); }
+    OTHERWISE (message, line) { SAY(message); }
+    ATTEMPT { SAY(INT(NAN)); }
+    OTHERWISE (message, line) { SAY(message); }
+}
+
+CUE test_builtin_constant_shadowing() {
+    INT INF = 5;
+    SAY(INF);
+}
+
+CUE test_formatting() {
+    SAY(STR(3.14159265, 2), STR(3.14159265, 0), STR(2, 3), STR(-1.5, 4), STR(INF, 2));
+    SAY(STR(0.1 + 0.2), STR(100.0), 1.0 / 3.0);
+    FLOAT32 third = 1.0 / 3.0;
+    SAY(STR(third), STR(third, 10));
+    ATTEMPT { SAY(STR(3.14, -1)); }
+    OTHERWISE (message, line) { SAY(message); }
+}
+
+test_literal_forms();
+test_int_to_float();
+test_float32_overflow();
+test_nan_and_inf();
+test_builtin_constant_shadowing();
+test_formatting();

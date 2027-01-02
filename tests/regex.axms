@@ -10,3 +10,5 @@ SAY(REPLACE("abc", "x*", "-"));
 
 ATTEMPT { SAY(MATCH(text, "(")); }
 OTHERWISE (message, line) { SAY(message); }
+// raw strings keep backslashes inside patterns
+SAY(FIND("a1.b22", r"\.[a-z][0-9]+"));

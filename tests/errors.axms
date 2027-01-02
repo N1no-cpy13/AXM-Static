@@ -1,42 +1,50 @@
-// ATTEMPT / OTHERWISE and FAIL
-CUE divide(INT a, INT b) -> INT { RETURN a / b; }
+// error handling: ATTEMPT, OTHERWISE, FAIL
+// The last FAIL is expected to stop the program with an error.
 
+CUE divide(INT a, INT b) -> INT { RETURN a / b; }
 CUE require_positive(INT n) -> INT {
     IF (n > 0) { RETURN n; }
     FAIL("not positive: {n}");
 }
 
-ATTEMPT { SAY(divide(1, 0)); }
-OTHERWISE (message, line) { SAY("caught: {message} (line {line})"); }
-
-ATTEMPT { require_positive(-5); SAY("skipped"); }
-OTHERWISE (message, line) { SAY(message); }
-
-LIST(INT) a = [1];
-ATTEMPT {
-    a.PUSH(2);
-    SAY(a[9]);
-} OTHERWISE (message, line) {
-    SAY(message);
-}
-SAY("changes made before the error stay: {a}");
-
-ATTEMPT {
-    ATTEMPT { FAIL("inner"); }
-    OTHERWISE (message, line) { FAIL(message + " then outer"); }
-} OTHERWISE (message, line) {
-    SAY(message);
+CUE test_catching() {
+    ATTEMPT { SAY(divide(1, 0)); }
+    OTHERWISE (message, line) { SAY("caught: {message} (line {line})"); }
+    ATTEMPT { require_positive(-5); SAY("skipped"); }
+    OTHERWISE (message, line) { SAY(message); }
 }
 
-FOR (i IN 3) {
+CUE test_state_after_error() {
+    LIST(INT) a = [1];
     ATTEMPT {
-        IF (i == 1) { INT x = INT("oops"); SAY(x); }
-        SAY("ok {i}");
+        a.PUSH(2);
+        SAY(a[9]);
     } OTHERWISE (message, line) {
         SAY(message);
-        CONTINUE;
+    }
+    SAY("changes made before the error stay: {a}");
+}
+
+CUE test_nested_and_loops() {
+    ATTEMPT {
+        ATTEMPT { FAIL("inner"); }
+        OTHERWISE (message, line) { FAIL(message + " then outer"); }
+    } OTHERWISE (message, line) {
+        SAY(message);
+    }
+    FOR (i IN 3) {
+        ATTEMPT {
+            IF (i == 1) { INT x = INT("oops"); SAY(x); }
+            SAY("ok {i}");
+        } OTHERWISE (message, line) {
+            SAY(message);
+            CONTINUE;
+        }
     }
 }
 
+test_catching();
+test_state_after_error();
+test_nested_and_loops();
 FAIL("uncaught errors still stop the program");
 SAY("never printed");

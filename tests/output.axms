@@ -1,0 +1,6 @@
+// output: SAY, PRINT, EPRINT
+
+PRINT("a", 1, [2]);
+PRINT(" b\n");
+EPRINT("to stderr\n");
+SAY("normal line");

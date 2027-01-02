@@ -1,4 +1,4 @@
-// @LOAD <system>: run with   printf 'Ana\n20\n' | ./tests/system
+// @LOAD <system>: run with   printf 'Ana\n20\n' | ./system
 @LOAD <system>
 
 STR name = INPUT("name? ");

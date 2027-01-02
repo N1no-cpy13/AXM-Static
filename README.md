@@ -104,6 +104,8 @@ FOR (i IN 5) {
 - Default parameters, `NAMESPACE`, `TYPE(x)` and `x IS INT`
 - `MAP`, `FILTER`, `REDUCE` and `SORT(cue)` on lists
 - Text over several lines with `"""..."""`, raw text with `r"..."`, and `STR(x, 2)` for a fixed number of digits
+- `**`, `??`, named arguments, `STEP`, and `FOR (key, value IN dict)`
+- `PRINT` and `EPRINT`, negative positions, and `SUM`, `MIN`, `MAX`, `PAD_LEFT`
 - `NAN` and `INF`, and ordering of lists and dictionaries with `<` and `>`
 - An optional `CUE main(LIST(STR) args) -> INT` that receives the command line
 

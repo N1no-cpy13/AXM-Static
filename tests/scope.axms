@@ -1,0 +1,82 @@
+// scope: top-level constants, SHARED variables, NAMESPACE
+
+INT! LIMIT = 10;
+INT! DOUBLE_LIMIT = LIMIT * 2;
+STR! TITLE = "axm " + STR(DOUBLE_LIMIT);
+LIST(STR)! MODES = ["on", "off"];
+DICT(STR, INT)! PORTS = {"web": 80};
+
+SHARED LIST(INT) stack = [];
+SHARED INT calls = 0;
+SHARED STR label = "start";
+SHARED LIST(LIST(STR)) history = [[]];
+
+NAMESPACE geo {
+    ENUM Shape { SQUARE, CIRCLE }
+    INT! SIDE = 3;
+    SHARED INT made = 0;
+    SHARED LIST(STR) history = [];
+    CUE area(Shape shape, INT size = SIDE) -> INT {
+        made++;
+        history.PUSH("{shape}");
+        IF (shape == Shape.SQUARE) { RETURN size * size; }
+        RETURN 3 * size * size;
+    }
+    CUE twice(INT size) -> INT { RETURN area(Shape.SQUARE, size) * 2; }
+}
+
+CUE push(INT value) -> VOID {
+    stack.PUSH(value);
+    calls++;
+}
+CUE pop() -> INT {
+    IF (stack.LEN() == 0) { FAIL("stack underflow"); }
+    calls++;
+    RETURN stack.POP();
+}
+CUE replace_all() -> INT {
+    label = "renamed";
+    stack = [7, 8, 9];
+    history = [["new"]];
+    RETURN 0;
+}
+CUE copy_modes() -> LIST(STR) {
+    LIST(STR) mine = MODES;
+    mine.PUSH("auto");
+    RETURN mine;
+}
+
+CUE test_constants() {
+    SAY(LIMIT, DOUBLE_LIMIT, TITLE, MODES, PORTS["web"]);
+    SAY(MODES.HAS("off"), MODES.JOIN(","));
+    SAY(copy_modes(), MODES);
+}
+
+CUE test_shared() {
+    push(10);
+    push(20);
+    push(pop() + pop());
+    SAY(stack, calls);
+    // values already read stay valid while a CUE replaces the variable
+    SAY(label, replace_all(), label);
+    SAY(stack[replace_all()], stack);
+    history[0].PUSH(label + STR(replace_all()));
+    SAY(history);
+    ATTEMPT {
+        FOR (i IN 5) { SAY(pop()); }
+    } OTHERWISE (message, line) {
+        SAY(message);
+    }
+}
+
+CUE test_namespace() {
+    geo.Shape shape = geo.Shape.CIRCLE;
+    SAY(geo.area(shape), geo.area(geo.Shape.SQUARE, 5), geo.twice(2));
+    geo.history.PUSH("manual");
+    geo.made += 10;
+    SAY(geo.made, geo.SIDE, geo.history, "side = {geo.SIDE}");
+}
+
+test_constants();
+test_shared();
+test_namespace();
