@@ -1,0 +1,70 @@
+// multiple return values: -> (T, T), RETURN a, b and unpacking
+
+ENUM Level { LOW, HIGH }
+
+CUE divmod(INT a, INT b) -> (INT, INT) {
+    RETURN a / b, a % b;
+}
+
+CUE split_name(STR full) -> (STR, STR) {
+    LIST(STR) parts = full.SPLIT(" ");
+    RETURN parts[0], parts[1];
+}
+
+CUE summary(LIST(INT) values) -> (INT, LIST(INT), DICT(STR, INT), Level) {
+    LIST(INT) ordered = values;
+    ordered.SORT();
+    RETURN values.SUM(), ordered, {"count": values.LEN()}, Level.HIGH;
+}
+
+CUE maybe(INT key) -> (STR?, FLOAT) {
+    IF (key > 0) { RETURN "key {key}", 1; }
+    RETURN NULL, 0;
+}
+
+CUE failing(STR prefix) -> (STR, INT) {
+    STR kept = prefix + "!";
+    RETURN kept + "", 1 / 0;
+}
+
+CUE countdown(INT n) -> (INT, STR) {
+    IF (n == 0) { RETURN 0, ""; }
+    INT steps, STR trail = countdown(n - 1);
+    RETURN steps + 1, trail + STR(n);
+}
+
+INT quotient, INT remainder = divmod(17, 5);
+SAY(quotient, remainder);
+
+STR first, STR last = split_name("Ada Lovelace");
+first += "!";
+SAY(first, last);
+
+INT total, LIST(INT) ordered, DICT(STR, INT) info, Level level = summary([3, 1, 2]);
+SAY(total, ordered, info, level);
+
+STR? label, FLOAT weight = maybe(5);
+IF (label != NULL) { SAY(label, weight); }
+STR? none, FLOAT zero = maybe(0);
+SAY(none ?? "nothing", zero);
+
+INT? wrapped, INT? other = divmod(9, 4);
+SAY(wrapped, other);
+
+ATTEMPT {
+    STR a, INT b = failing("x");
+    SAY(a, b);
+} OTHERWISE (message, line) {
+    SAY(message);
+}
+
+INT steps, STR trail = countdown(5);
+SAY(steps, trail);
+
+divmod(1, 1);
+split_name("ignored result");
+FOR (i IN 3) {
+    STR left, STR right = split_name("loop {i}");
+    IF (i == 1) { CONTINUE; }
+    SAY(left, right);
+}

@@ -1,0 +1,12 @@
+// @LOAD <time>: the values change every run, so only ranges are checked
+@LOAD <time>
+
+FLOAT began = CLOCK();
+SLEEP(0.2);
+FLOAT elapsed = CLOCK() - began;
+SAY("elapsed in range:", elapsed >= 0.2 AND elapsed < 5.0);
+
+SAY("seconds since 1970 look right:", NOW() > 1700000000);
+SAY(YEAR() >= 2026, MONTH() >= 1 AND MONTH() <= 12, DAY() >= 1 AND DAY() <= 31);
+SAY(HOUR() >= 0 AND HOUR() <= 23, MINUTE() >= 0 AND MINUTE() <= 59, SECOND() >= 0 AND SECOND() <= 60);
+SAY("today is {YEAR()}-{MONTH()}-{DAY()}");

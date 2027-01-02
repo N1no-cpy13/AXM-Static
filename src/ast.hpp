@@ -24,13 +24,15 @@ struct Type {
         UInt8, UInt16, UInt32, UInt64,
         Float32, Float64,
         Bool, Char, Str,
-        List, Dict, Enum
+        List, Dict, Enum,
+        Tuple  // only as the result of a CUE: -> (INT, STR)
     };
     Kind kind;
     bool nullable = false;             // may also hold NULL
     Kind key = Void;                   // DICT key
     std::shared_ptr<const Type> item;  // LIST item or DICT value
     std::shared_ptr<const EnumInfo> enumeration;  // of an ENUM, or of a DICT key
+    std::shared_ptr<const std::vector<Type>> parts;  // of a Tuple
 
     Type(Kind kind_ = Void) : kind(kind_) {}
 
@@ -53,6 +55,9 @@ struct Type {
         return t;
     }
 
+    static Type tupleOf(std::vector<Type> parts_);
+
+    bool isTuple() const { return kind == Tuple; }
     bool isEnum() const { return kind == Enum; }
     bool isList() const { return kind == List; }
     bool isDict() const { return kind == Dict; }
@@ -69,9 +74,21 @@ struct Type {
     bool managed() const { return kind == Str || kind == List || kind == Dict; }
 };
 
+inline Type Type::tupleOf(std::vector<Type> parts_) {
+    Type t(Tuple);
+    t.parts = std::make_shared<const std::vector<Type>>(std::move(parts_));
+    return t;
+}
+
+bool operator==(const Type& a, const Type& b);
 inline bool operator==(const Type& a, const Type& b) {
     if (a.kind != b.kind || a.nullable != b.nullable || a.key != b.key || a.enumeration != b.enumeration)
         return false;
+    if (a.parts || b.parts) {
+        if (!a.parts || !b.parts || a.parts->size() != b.parts->size()) return false;
+        for (size_t i = 0; i < a.parts->size(); ++i)
+            if (!((*a.parts)[i] == (*b.parts)[i])) return false;
+    }
     if (!a.item || !b.item) return !a.item && !b.item;
     return *a.item == *b.item;
 }
@@ -126,7 +143,8 @@ using Block = std::vector<StmtPtr>;
 struct Stmt {
     enum class Kind {
         VarDecl, Assign, If, While, For, Return, Break, Continue,
-        Say, Switch, Case, Attempt, Expression
+        Say, Switch, Case, Attempt, Expression,
+        Unpack  // INT a, STR b = f();
     };
     Kind kind;
     int line;
@@ -138,7 +156,9 @@ struct Stmt {
     ExprPtr start;               // For: the first number of a..b
     ExprPtr stride;              // For: the number after STEP, may be null
     std::string valueName;       // For: v in FOR (k, v IN dict)
-    std::vector<ExprPtr> values;  // Case: the values after the first
+    std::vector<ExprPtr> values;  // Case and Return: the values after the first
+    struct Target { Type type; std::string name; bool constant; };
+    std::vector<Target> targets;  // Unpack: the variables, in order
     std::string name;            // VarDecl, Assign, For
     std::string op;              // Assign: =, +=, ...
     ExprPtr expr;                // value, condition, limit, or subject (null: bare RETURN)

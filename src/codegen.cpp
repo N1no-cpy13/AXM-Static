@@ -143,6 +143,11 @@ private:
             return llvm::StructType::get(context,
                                          {builder.getInt1Ty(), typeOf(type.notNull())});
         if (isInteger(type)) return builder.getIntNTy(bitsOf(type));
+        if (type.isTuple()) {
+            std::vector<llvm::Type*> parts;
+            for (const Type& part : *type.parts) parts.push_back(typeOf(part));
+            return llvm::StructType::get(context, parts);
+        }
         switch (type.kind) {
             case Type::Float32: return builder.getFloatTy();
             case Type::Float64: return builder.getDoubleTy();
@@ -291,12 +296,31 @@ private:
             unhold(value);
         else if (e.kind != Expr::Kind::Null)
             value = clone(value, e.type);
-        if (target.nullable && !e.type.nullable) {
-            Value* wrapped = llvm::Constant::getNullValue(typeOf(target));
-            wrapped = builder.CreateInsertValue(wrapped, builder.getInt1(true), 0);
-            value = builder.CreateInsertValue(wrapped, value, 1);
-        }
+        if (target.nullable && !e.type.nullable) value = wrap(value, target);
         return value;
+    }
+
+    // a value as a nullable that holds it
+    Value* wrap(Value* value, const Type& target) {
+        Value* wrapped = llvm::Constant::getNullValue(typeOf(target));
+        wrapped = builder.CreateInsertValue(wrapped, builder.getInt1(true), 0);
+        return builder.CreateInsertValue(wrapped, value, 1);
+    }
+
+    // RETURN a, b: all of them are built before anything is freed
+    Value* several(const Stmt& s) {
+        const std::vector<Type>& parts = *returnType.parts;
+        std::vector<Value*> values;
+        for (size_t i = 0; i < parts.size(); ++i) {
+            values.push_back(owned(i ? *s.values[i - 1] : *s.expr, parts[i]));
+            hold(values.back(), parts[i]);  // a later one may fail
+        }
+        Value* result = llvm::Constant::getNullValue(typeOf(returnType));
+        for (unsigned i = 0; i < values.size(); ++i) {
+            unhold(values[i]);
+            result = builder.CreateInsertValue(result, values[i], i);
+        }
+        return result;
     }
 
     // frees what every scope from 'depth' inwards owns
@@ -384,9 +408,23 @@ private:
                 if (s.type.managed()) forEach(s);
                 else forStatement(s);
                 break;
+            case Stmt::Kind::Unpack: {
+                Value* values = expression(*s.expr);  // each one is now ours
+                for (unsigned i = 0; i < s.targets.size(); ++i) {
+                    const Stmt::Target& target = s.targets[i];
+                    const Type& part = (*s.expr->type.parts)[i];
+                    Value* value = builder.CreateExtractValue(values, i);
+                    if (target.type.nullable && !part.nullable) value = wrap(value, target.type);
+                    auto* slot = newSlot(typeOf(target.type), target.name);
+                    builder.CreateStore(value, slot);
+                    scopes.back()[target.name] = {slot, target.type};
+                }
+                break;
+            }
             case Stmt::Kind::Return:
                 if (s.expr) {
-                    Value* value = owned(*s.expr, returnType);
+                    Value* value = returnType.isTuple() ? several(s)
+                                                        : owned(*s.expr, returnType);
                     freeFrom(0);
                     leave();
                     builder.CreateRet(value);
@@ -429,7 +467,13 @@ private:
                     raise();
                 } else {
                     Value* value = expression(*s.expr);
-                    discard(*s.expr, value);
+                    if (s.expr->type.isTuple()) {
+                        const std::vector<Type>& parts = *s.expr->type.parts;
+                        for (unsigned i = 0; i < parts.size(); ++i)
+                            release(builder.CreateExtractValue(value, i), parts[i]);
+                    } else {
+                        discard(*s.expr, value);
+                    }
                 }
                 break;
         }
@@ -1312,6 +1356,14 @@ private:
         Value* line = builder.getInt32(e.line);
         llvm::Type* real = builder.getDoubleTy();
         llvm::Type* wide = builder.getInt64Ty();
+
+        if (name == "NOW") return runtime("axms_now", wide, {});
+        if (name == "CLOCK") return runtime("axms_clock", real, {});
+        static const std::vector<std::string> fields = {"YEAR", "MONTH", "DAY",
+                                                        "HOUR", "MINUTE", "SECOND"};
+        for (size_t i = 0; i < fields.size(); ++i)
+            if (name == fields[i])
+                return runtime("axms_local_time", wide, {builder.getInt32(i)});
 
         if (name == "TYPE") {
             const Expr& subject = *e.args[0];

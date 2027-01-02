@@ -35,9 +35,9 @@ public:
         while (check(TokenKind::KwLoad)) {
             const std::string name = cur().text;
             if (name != "math" && name != "random" && name != "system" &&
-                name != "regex")
+                name != "regex" && name != "time")
                 fail("unknown module <" + name + ">, there are <math>, <random>, "
-                     "<system>, and <regex>");
+                     "<system>, <regex>, and <time>");
             if (!result.loads.insert(name).second) fail("<" + name + "> is loaded twice");
             advance();
         }
@@ -211,6 +211,17 @@ private:
         return result;
     }
 
+    // (T, T, ...): the values a CUE returns together
+    Type tupleType() {
+        advance();  // (
+        std::vector<Type> parts;
+        do parts.push_back(type());
+        while (match(TokenKind::Comma));
+        expect(TokenKind::RParen, "')'");
+        if (parts.size() < 2) fail("write one result without ( ), as in -> INT");
+        return Type::tupleOf(std::move(parts));
+    }
+
     Type scalarType() {
         if (const auto info = takeEnum()) return Type::enumOf(info);
         if (!check(TokenKind::TypeName))
@@ -239,7 +250,7 @@ private:
         }
         expect(TokenKind::RParen, "')'");
         if (match(TokenKind::Arrow) && !match(TokenKind::KwVoid))
-            result.returnType = type();
+            result.returnType = check(TokenKind::LParen) ? tupleType() : type();
         result.body = block();
         return result;
     }
@@ -313,7 +324,10 @@ private:
             case TokenKind::KwReturn: {
                 advance();
                 auto s = make(Stmt::Kind::Return, line);
-                if (!check(TokenKind::Semicolon)) s->expr = expression();
+                if (!check(TokenKind::Semicolon)) {
+                    s->expr = expression();
+                    while (match(TokenKind::Comma)) s->values.push_back(expression());
+                }
                 endStatement();
                 return s;
             }
@@ -370,8 +384,22 @@ private:
             s->name = expect(TokenKind::Identifier, "variable name").text;
             if (!declaringMember) local(s->name);
             declaringMember = false;
+            if (check(TokenKind::Comma)) {  // INT a, STR b = f();
+                s->kind = Stmt::Kind::Unpack;
+                s->targets.push_back({s->type, s->name, s->constant});
+                while (match(TokenKind::Comma)) {
+                    Stmt::Target target;
+                    target.type = type();
+                    target.constant = match(TokenKind::Bang);
+                    target.name = expect(TokenKind::Identifier, "variable name").text;
+                    local(target.name);
+                    s->targets.push_back(std::move(target));
+                }
+            }
             expect(TokenKind::Assign, "'=' (a variable needs a start value)");
             s->expr = expression();
+            if (s->kind == Stmt::Kind::Unpack && check(TokenKind::Comma))
+                fail("several values can only come from a CUE that returns them");
             endStatement();
             return s;
         }

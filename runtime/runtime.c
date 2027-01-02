@@ -84,6 +84,34 @@ void axms_sleep(double seconds) {
     }
 }
 
+/* ---------- time (@LOAD <time>) ---------- */
+static struct timespec started; /* when the program began */
+
+long long axms_now(void) { return (long long)time(NULL); }
+
+/* seconds since the program started; never jumps when the clock is changed */
+double axms_clock(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (double)(now.tv_sec - started.tv_sec) +
+           (double)(now.tv_nsec - started.tv_nsec) / 1e9;
+}
+
+/* a part of the local date and time: 0 year ... 5 second */
+long long axms_local_time(int field) {
+    const time_t now = time(NULL);
+    struct tm parts;
+    localtime_r(&now, &parts);
+    switch (field) {
+        case 0: return parts.tm_year + 1900;
+        case 1: return parts.tm_mon + 1;
+        case 2: return parts.tm_mday;
+        case 3: return parts.tm_hour;
+        case 4: return parts.tm_min;
+        default: return parts.tm_sec;
+    }
+}
+
 /* ---------- errors ---------- */
 /* axms_fail only records the error; the compiled code checks the flag,
    frees what it holds, and jumps to OTHERWISE or returns to its caller */
@@ -144,6 +172,7 @@ void axms_start(void) {
     size_t size = (size_t)8 << 20;
     if (getrlimit(RLIMIT_STACK, &limit) == 0)
         size = limit.rlim_cur == RLIM_INFINITY ? (size_t)512 << 20 : (size_t)limit.rlim_cur;
+    clock_gettime(CLOCK_MONOTONIC, &started);
     stack_start = (uintptr_t)&here;
     stack_room = size - size / 8; /* keep a margin for the error itself */
 }

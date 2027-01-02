@@ -2,6 +2,11 @@
 #include "ast.hpp"
 
 std::string typeName(Type type) {
+    if (type.isTuple()) {
+        std::string list;
+        for (const Type& part : *type.parts) list += (list.empty() ? "(" : ", ") + typeName(part);
+        return list + ")";
+    }
     // same order as Type::Kind, up to Str
     static const char* names[] = {
         "VOID", "INT8", "INT16", "INT32", "INT",
@@ -93,8 +98,17 @@ void printStmt(const Stmt& s, int depth, std::ostream& out) {
         case Stmt::Kind::Case: out << "case "; break;
         case Stmt::Kind::Attempt: out << "attempt"; break;
         case Stmt::Kind::Expression: break;
+        case Stmt::Kind::Unpack:
+            out << "unpack ";
+            for (const auto& target : s.targets)
+                out << typeName(target.type) << (target.constant ? "! " : " ") << target.name << ' ';
+            break;
     }
     if (s.expr) printExpr(*s.expr, out);
+    for (const auto& value : s.values) {
+        out << ' ';
+        printExpr(*value, out);
+    }
     for (const auto& part : s.parts) {
         out << ' ';
         printExpr(*part, out);

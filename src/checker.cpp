@@ -80,6 +80,7 @@ public:
         random = program.loads.count("random") > 0;
         system = program.loads.count("system") > 0;
         regex = program.loads.count("regex") > 0;
+        clock = program.loads.count("time") > 0;
         spaces = program.namespaces;
         for (const auto& info : program.enums) {
             enumNames.insert(info->name);
@@ -97,8 +98,8 @@ public:
             if (!tasks.emplace(t.name, &t).second)
                 fail(t.line, "CUE '" + t.name + "' is defined twice");
         }
-        for (const Stmt* s : declarations(program.statements))
-            topLevelNames[s->name] = true;
+        for (const std::string& name : declarations(program.statements))
+            topLevelNames[name] = true;
 
         // top-level constants with a constant value are visible inside every CUE
         current = nullptr;
@@ -152,7 +153,8 @@ private:
     std::vector<Scope> scopes;
     const Task* current = nullptr;
     int loops = 0;
-    bool math = false, random = false, system = false, regex = false;  // @LOAD
+    bool math = false, random = false, system = false, regex = false, clock = false;  // @LOAD
+    const Expr* severalAllowed = nullptr;  // the call whose results are being taken
     std::set<std::string> spaces;
     std::set<std::string> enumNames;
     Names checked;                    // nullable variables known to hold a value
@@ -174,6 +176,9 @@ private:
             "CHOICE", "SAMPLE", "SHUFFLE", "SEED"};
         static const std::set<std::string> inSystem = {"INPUT", "EXIT", "ASSERT"};
         static const std::set<std::string> inRegex = {"MATCH", "FIND", "GROUPS", "REPLACE"};
+        static const std::set<std::string> inTime = {
+            "NOW", "YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND", "CLOCK"};
+        if (inTime.count(name)) return "time";
         if (inSystem.count(name)) return "system";
         if (inRegex.count(name)) return "regex";
         return inMath.count(name) ? "math" : inRandom.count(name) ? "random" : nullptr;
@@ -183,6 +188,7 @@ private:
         return module == "math"     ? math
                : module == "system" ? system
                : module == "regex"  ? regex
+               : module == "time"   ? clock
                                     : random;
     }
 
@@ -254,10 +260,12 @@ private:
                          "CUE main(LIST(STR) args) -> INT");
     }
 
-    static std::vector<const Stmt*> declarations(const Block& b) {
-        std::vector<const Stmt*> result;
-        for (const auto& s : b)
-            if (s->kind == Stmt::Kind::VarDecl) result.push_back(s.get());
+    static std::vector<std::string> declarations(const Block& b) {
+        std::vector<std::string> result;
+        for (const auto& s : b) {
+            if (s->kind == Stmt::Kind::VarDecl) result.push_back(s->name);
+            for (const auto& target : s->targets) result.push_back(target.name);
+        }
         return result;
     }
 
@@ -524,8 +532,20 @@ private:
                 if (!current) fail(s.line, "RETURN is only allowed inside a CUE");
                 if (current->returnType == Type::Void) {
                     if (s.expr) fail(s.line, "this CUE has no '->', so RETURN takes no value");
+                } else if (current->returnType.isTuple()) {
+                    const std::vector<Type>& parts = *current->returnType.parts;
+                    if (!s.expr || s.values.size() + 1 != parts.size())
+                        fail(s.line, "this CUE returns " + typeName(current->returnType) +
+                                         ", so RETURN needs " + std::to_string(parts.size()) +
+                                         " values");
+                    expectType(*s.expr, parts[0], "RETURN value 1");
+                    for (size_t i = 0; i < s.values.size(); ++i)
+                        expectType(*s.values[i], parts[i + 1],
+                                   "RETURN value " + std::to_string(i + 2));
                 } else {
                     if (!s.expr) fail(s.line, "RETURN needs a value");
+                    if (!s.values.empty())
+                        fail(s.line, "this CUE returns one value, write -> (T, T) for several");
                     expectType(*s.expr, current->returnType, "RETURN value");
                 }
                 break;
@@ -539,8 +559,34 @@ private:
                     present(*part);
                 break;
             case Stmt::Kind::Expression:
+                severalAllowed = s.expr.get();  // the results may be thrown away
                 expression(*s.expr);  // a call, may return nothing
                 break;
+            case Stmt::Kind::Unpack: unpack(s); break;
+        }
+    }
+
+    // INT a, STR b = f();
+    void unpack(Stmt& s) {
+        Expr& source = *s.expr;
+        const std::string only = "only a CUE that returns several values can fill "
+                                 "several variables";
+        if (source.kind != Expr::Kind::Call) fail(s.line, only);
+        severalAllowed = &source;
+        const Type got = expression(source);
+        if (!got.isTuple()) fail(s.line, only);
+        const std::vector<Type>& parts = *got.parts;
+        if (parts.size() != s.targets.size())
+            fail(s.line, "CUE '" + source.text + "' returns " + std::to_string(parts.size()) +
+                             " values, not " + std::to_string(s.targets.size()));
+        for (size_t i = 0; i < parts.size(); ++i) {
+            const Stmt::Target& target = s.targets[i];
+            if (parts[i] != target.type &&
+                !(target.type.nullable && parts[i] == target.type.notNull()))
+                fail(s.line, "'" + target.name + "' is " + typeName(target.type) +
+                                 ", but this value is " + typeName(parts[i]));
+            declare(s.line, target.name, target.type, target.constant);
+            if (target.type.nullable && !parts[i].nullable) checked.insert(target.name);
         }
     }
 
@@ -639,7 +685,15 @@ private:
                 return e.type = Type::Str;
             case Expr::Kind::Unary: return e.type = unary(e, hint);
             case Expr::Kind::Binary: return e.type = binary(e, hint);
-            case Expr::Kind::Call: return e.type = call(e, hint);
+            case Expr::Kind::Call: {
+                const bool taken = severalAllowed == &e;
+                e.type = call(e, hint);
+                if (e.type.isTuple() && !taken)
+                    fail(e.line, "CUE '" + e.text + "' returns " +
+                                     std::to_string(e.type.parts->size()) +
+                                     " values, take them with INT a, INT b = " + e.text + "(...)");
+                return e.type;
+            }
         }
         return Type::Void;
     }
@@ -727,7 +781,7 @@ private:
         const Task& task = *it->second;
         const size_t wanted = reduce ? 2 : 1;
         if (task.params.size() != wanted || task.params.back().type != item ||
-            task.returnType == Type::Void)
+            task.returnType == Type::Void || task.returnType.isTuple())
             fail(e.line, "." + name + "() needs a CUE that takes " +
                              (reduce ? "(the total, " + typeName(item) + ")" : typeName(item)) +
                              " and returns a value");
@@ -866,6 +920,10 @@ private:
         const std::string& name = e.text;
         e.builtin = true;
         const std::string module = moduleOf(name);
+        if (module == "time") {
+            count(e, 0);
+            return name == "CLOCK" ? Type::Float64 : Type::Int64;
+        }
         if (module == "system") {
             if (name == "INPUT") {
                 if (e.args.size() > 1) fail(e.line, "INPUT() takes an optional prompt");
