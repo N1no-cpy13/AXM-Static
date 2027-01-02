@@ -2,7 +2,7 @@
 
 A statically typed, compiled variant of the AXM scripting language from Axiom-2D. The compiler is written in C++ and produces native executables through LLVM.
 
-> **Status:** experimental (v2). The language may change.
+> **Status:** experimental (v3). The language may change.
 
 > [!WARNING]
 > **Linux only for now.** AXM Static has only been tested on Linux.
@@ -100,9 +100,11 @@ FOR (i IN 5) {
 - `ENUM` types, such as `ENUM Color { RED, GREEN }`
 - Top-level constants that every `CUE` can read, and `SHARED` variables that every `CUE` can change
 - Ranges such as `FOR (i IN 1..5)` and `text[0..3]`, `++` and `--`, and `/* block comments */`
-- Optional modules: `@LOAD <math>` and `@LOAD <random>`
+- Optional modules: `@LOAD <math>`, `<random>`, `<system>` and `<regex>`
+- Default parameters, `NAMESPACE`, `TYPE(x)` and `x IS INT`
+- `MAP`, `FILTER` and `REDUCE` on lists
 
-The full rules are in [docs/v2.md](docs/v2.md).
+The full rules are in [docs/v3.md](docs/v3.md).
 
 ## Project layout
 
@@ -118,4 +120,4 @@ tests/       example programs you can run
 - Recursion stops with an error after 200,000 levels, or earlier when the stack is nearly full.
 - No classes or imports yet.
 - CUEs can only use top-level variables marked `SHARED`.
-- `LIST` and `DICT` cannot be ordered with `<` or `>`.
+- `DICT` values cannot be ordered with `<` or `>`.
